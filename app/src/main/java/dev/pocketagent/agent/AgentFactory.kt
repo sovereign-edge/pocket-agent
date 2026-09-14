@@ -1,9 +1,8 @@
 package dev.pocketagent.agent
 
-import com.anthropic.client.AnthropicClient
-import com.anthropic.client.okhttp.AnthropicOkHttpClient
 import com.fasterxml.jackson.databind.JsonNode
 import dev.pocketagent.PocketAgentApp
+import dev.pocketagent.flavor.Flavor
 import dev.pocketagent.tools.CreateCalendarEventTool
 import dev.pocketagent.tools.DeviceStatusTool
 import dev.pocketagent.tools.GlobalActionTool
@@ -34,34 +33,30 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 
-/** Builds agent loops with the right tools, prompt and policy for each kind of run. */
+/**
+ * Builds agent sessions with the right tools, prompt and policy for each kind of run. The build flavor's
+ * [ModelProvider] supplies the model; everything else here is shared.
+ */
 class AgentFactory(private val app: PocketAgentApp) {
 
-    @Volatile
-    private var cachedClient: Pair<String, AnthropicClient>? = null
+    /** How this build reaches a model: the Claude API, or free open-weight models. */
+    val provider: ModelProvider by lazy { Flavor.createProvider(app) }
 
-    /** The only network client in the app, and it only talks to api.anthropic.com. */
-    fun client(): AnthropicClient? {
-        val key = app.secrets.apiKey() ?: return null
-        cachedClient?.let { (cachedKey, client) -> if (cachedKey == key) return client }
-        return AnthropicOkHttpClient.builder().apiKey(key).maxRetries(3).build().also { cachedClient = key to it }
-    }
+    fun setupProblem(): String? = provider.setupProblem()
 
-    fun forgetClient() {
-        cachedClient?.second?.close()
-        cachedClient = null
-    }
+    /** Drops cached clients and loaded models so the next session picks up new settings. */
+    fun reset() = provider.reset()
 
-    fun newLoop(client: AnthropicClient, mode: RunMode, approver: Approver?, currentSession: () -> Long?): AgentLoop {
-        val settings = app.settings
-        return AgentLoop(
-            client = client,
-            model = settings.model,
-            effort = if (mode == RunMode.SUBAGENT) "low" else settings.effort,
-            systemPrompt = systemPrompt(mode),
-            tools = tools(mode, currentSession),
-            webTools = settings.isEnabled(ToolGroup.WEB),
+    /** Deletes what the provider stores (model choices, downloaded models); shared data is wiped by the app. */
+    fun wipe() = provider.wipe()
+
+    fun newSession(mode: RunMode, approver: Approver?, currentSession: () -> Long?): AgentSession {
+        val blocked = provider.blockedToolGroups()
+        return provider.newSession(
             mode = mode,
+            systemPrompt = systemPrompt(mode, blocked),
+            tools = tools(mode, currentSession, blocked),
+            webEnabled = app.settings.isEnabled(ToolGroup.WEB) && ToolGroup.WEB !in blocked,
             approver = approver,
         )
     }
@@ -87,31 +82,33 @@ class AgentFactory(private val app: PocketAgentApp) {
         }
     }
 
-    private fun tools(mode: RunMode, currentSession: () -> Long?): List<AgentTool> {
+    private fun tools(mode: RunMode, currentSession: () -> Long?, blocked: Set<ToolGroup>): List<AgentTool> {
         val s = app.settings
+        fun on(group: ToolGroup) = s.isEnabled(group) && group !in blocked
         val all = buildList {
-            if (s.isEnabled(ToolGroup.PERSONAL)) addAll(
+            if (on(ToolGroup.PERSONAL)) addAll(
                 listOf(
                     SearchContactsTool(app), ListSmsTool(app), SendSmsTool(app), ListCalendarEventsTool(app),
                     CreateCalendarEventTool(app), ListCallLogTool(app), ListNotificationsTool(app),
                 )
             )
-            if (s.isEnabled(ToolGroup.FILES)) addAll(listOf(ListFilesTool(app.workspace), ReadFileTool(app.workspace), WriteFileTool(app.workspace)))
-            if (s.isEnabled(ToolGroup.DEVICE)) addAll(listOf(DeviceStatusTool(app), ListAppsTool(app), OpenAppTool(app)))
-            if (s.isEnabled(ToolGroup.SCREEN) && mode == RunMode.INTERACTIVE) addAll(
+            if (on(ToolGroup.FILES)) addAll(listOf(ListFilesTool(app.workspace), ReadFileTool(app.workspace), WriteFileTool(app.workspace)))
+            if (on(ToolGroup.DEVICE)) addAll(listOf(DeviceStatusTool(app), ListAppsTool(app), OpenAppTool(app)))
+            if (on(ToolGroup.SCREEN) && mode == RunMode.INTERACTIVE) addAll(
                 listOf(ReadScreenTool(), ScreenshotTool(), TapTool(), TypeTextTool(), ScrollTool(), SwipeTool(), GlobalActionTool())
             )
-            if (s.isEnabled(ToolGroup.MEMORY)) addAll(
+            if (on(ToolGroup.MEMORY)) addAll(
                 listOf(MemoryTool(app.memory), SkillViewTool(app.skills), SkillManageTool(app.skills), SessionSearchTool(app.sessions, currentSession))
             )
-            if (s.isEnabled(ToolGroup.AUTOMATION)) addAll(listOf(ListSchedulesTool(app.schedules), ManageScheduleTool(app.schedules, app.scheduler)))
-            if (s.isEnabled(ToolGroup.SUBAGENTS) && mode == RunMode.INTERACTIVE) add(DelegateTasksTool(this@AgentFactory))
+            if (on(ToolGroup.AUTOMATION)) addAll(listOf(ListSchedulesTool(app.schedules), ManageScheduleTool(app.schedules, app.scheduler)))
+            if (on(ToolGroup.SUBAGENTS) && mode == RunMode.INTERACTIVE) add(DelegateTasksTool(this@AgentFactory))
+            addAll(provider.extraTools(mode).filter { on(it.group) })
         }
         // Unattended and sub-agent runs only get tools that can't change anything.
         return if (mode == RunMode.INTERACTIVE) all else all.filter { it.risk == Risk.READ }
     }
 
-    private fun systemPrompt(mode: RunMode): String = buildString {
+    private fun systemPrompt(mode: RunMode, blocked: Set<ToolGroup>): String = buildString {
         append(BASE_PROMPT)
         when (mode) {
             RunMode.UNATTENDED -> append("\n\n").append(UNATTENDED_PROMPT)
@@ -121,16 +118,14 @@ class AgentFactory(private val app: PocketAgentApp) {
         app.settings.customInstructions.takeIf { it.isNotBlank() }?.let {
             append("\n\n# The user's standing instructions\n").append(it.trim())
         }
-        if (app.settings.isEnabled(ToolGroup.MEMORY) && mode != RunMode.SUBAGENT) {
+        if (app.settings.isEnabled(ToolGroup.MEMORY) && ToolGroup.MEMORY !in blocked && mode != RunMode.SUBAGENT) {
             append("\n\n# Memory (snapshot from when this chat started)\n").append(app.memory.snapshot())
             append("\n\n# Skills (load with skill_view before using)\n").append(app.skills.index())
         }
     }
 
-    suspend fun runSubAgent(task: String): String {
-        val client = client() ?: error("No API key.")
-        return newLoop(client, RunMode.SUBAGENT, approver = null, currentSession = { null }).send(task) {}
-    }
+    suspend fun runSubAgent(task: String): String =
+        newSession(RunMode.SUBAGENT, approver = null, currentSession = { null }).send(task) {}
 
     private companion object {
         val BASE_PROMPT = """

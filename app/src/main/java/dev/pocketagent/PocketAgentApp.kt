@@ -52,7 +52,7 @@ class PocketAgentApp : Application() {
         skills.clear()
         sessions.deleteAll()
         workspace.root.listFiles()?.forEach { it.deleteRecursively() }
-        factory.forgetClient()
+        factory.wipe()
         secrets.wipe()
         settings.clear()
     }

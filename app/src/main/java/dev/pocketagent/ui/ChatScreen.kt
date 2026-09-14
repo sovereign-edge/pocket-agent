@@ -96,9 +96,9 @@ fun ChatScreen(app: PocketAgentApp, voice: Voice, assistLaunch: MutableState<Boo
             TextButton(onClick = { controller.newChat() }, enabled = items.isNotEmpty()) { Text("New chat") }
         }
 
-        if (!app.secrets.hasApiKey()) {
+        app.factory.setupProblem()?.let { problem ->
             Text(
-                "Add your Anthropic API key in Settings to start.",
+                problem,
                 color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(horizontal = 16.dp),
             )

@@ -52,6 +52,21 @@ android {
     // ./gradlew connectedReleaseAndroidTest -Pminify -PtestRelease runs instrumented tests against the shrunk build.
     testBuildType = if (providers.gradleProperty("testRelease").isPresent) "release" else "debug"
 
+    // claude: the Claude API. free: open-weight models on the phone, your own server, or a hosted API.
+    flavorDimensions += "model"
+    productFlavors {
+        create("claude") {
+            dimension = "model"
+        }
+        create("free") {
+            dimension = "model"
+            applicationIdSuffix = ".free"
+            ndk {
+                abiFilters += "arm64-v8a"
+            }
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -62,6 +77,10 @@ android {
     }
 
     packaging {
+        // The on-device engine picks its CPU variant by listing the extracted native library directory.
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += setOf(
                 "META-INF/DEPENDENCIES",
@@ -75,7 +94,9 @@ android {
 }
 
 dependencies {
-    implementation("com.anthropic:anthropic-java:2.62.0")
+    "claudeImplementation"("com.anthropic:anthropic-java:2.62.0")
+    "freeImplementation"(project(":llama"))
+    "freeImplementation"("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.fasterxml.jackson.core:jackson-databind:2.19.4")
     implementation("org.jetbrains.kotlin:kotlin-reflect:2.4.20")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")

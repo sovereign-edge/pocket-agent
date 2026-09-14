@@ -49,8 +49,8 @@ class AgentRunService : Service() {
         val task = app.schedules.get(taskId) ?: return
         scheduledJobs[taskId] = scope.launch {
             val report = try {
-                val client = app.factory.client() ?: error("No API key is configured.")
-                val loop = app.factory.newLoop(client, RunMode.UNATTENDED, approver = null) { null }
+                app.factory.setupProblem()?.let { error(it) }
+                val loop = app.factory.newSession(RunMode.UNATTENDED, approver = null) { null }
                 val sessionId = withContext(Dispatchers.IO) {
                     app.sessions.create("automation", task.title).also { app.sessions.addTurn(it, "user", task.prompt) }
                 }

@@ -1,11 +1,7 @@
 package dev.pocketagent
 
-import com.anthropic.errors.AnthropicIoException
-import com.anthropic.errors.AnthropicServiceException
-import com.anthropic.errors.RateLimitException
-import com.anthropic.errors.UnauthorizedException
 import dev.pocketagent.agent.AgentEvent
-import dev.pocketagent.agent.AgentLoop
+import dev.pocketagent.agent.AgentSession
 import dev.pocketagent.agent.Approver
 import dev.pocketagent.agent.RunMode
 import dev.pocketagent.agent.ToolStatus
@@ -31,7 +27,7 @@ data class ChatItem(
     enum class Kind { USER, ASSISTANT, THINKING, TOOL, NOTICE }
 }
 
-/** The in-app chat (API-key mode): owns the current [AgentLoop] and exposes UI state. Approvals go through [ApprovalBroker]. */
+/** The in-app chat (API-key mode): owns the current [AgentSession] and exposes UI state. Approvals go through [ApprovalBroker]. */
 class ChatController(private val app: PocketAgentApp) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -39,7 +35,7 @@ class ChatController(private val app: PocketAgentApp) {
     val running = MutableStateFlow(false)
     val finishedReplies = MutableSharedFlow<String>(extraBufferCapacity = 4)
 
-    private var loop: AgentLoop? = null
+    private var loop: AgentSession? = null
     private var sessionId: Long? = null
     private var job: Job? = null
     private var nextId = 0L
@@ -58,12 +54,16 @@ class ChatController(private val app: PocketAgentApp) {
     fun send(text: String) {
         val message = text.trim()
         if (running.value || message.isEmpty()) return
-        val client = app.factory.client()
-        if (client == null) {
-            add(ChatItem.Kind.NOTICE, "Add your Anthropic API key in Settings first, or use Claude Code through the bridge.")
+        app.factory.setupProblem()?.let { problem ->
+            add(ChatItem.Kind.NOTICE, problem)
             return
         }
-        val loop = loop ?: app.factory.newLoop(client, RunMode.INTERACTIVE, approver) { sessionId }.also { loop = it }
+        val loop = loop ?: try {
+            app.factory.newSession(RunMode.INTERACTIVE, approver) { sessionId }.also { loop = it }
+        } catch (e: Exception) {
+            add(ChatItem.Kind.NOTICE, describeError(e))
+            return
+        }
         add(ChatItem.Kind.USER, message)
         currentAssistant = null
         currentThinking = null
@@ -139,11 +139,5 @@ class ChatController(private val app: PocketAgentApp) {
         return id
     }
 
-    private fun describeError(e: Exception): String = when (e) {
-        is UnauthorizedException -> "The API key was rejected. Check it in Settings."
-        is RateLimitException -> "Rate limited by the API. Wait a moment and try again."
-        is AnthropicServiceException -> "API error ${e.statusCode()}: ${e.message}"
-        is AnthropicIoException -> "Network error: ${e.message}. Check that Pocket Agent has the Network permission."
-        else -> "Error: ${e.message ?: e.javaClass.simpleName}"
-    }
+    private fun describeError(e: Exception): String = app.factory.provider.describeError(e)
 }

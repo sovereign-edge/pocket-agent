@@ -25,6 +25,11 @@ class SecretStore(context: Context) {
     fun apiKey(): String? = get(API_KEY)
     fun clearApiKey() = prefs.edit().remove(API_KEY).apply()
 
+    /** Other named secrets, such as the free flavor's Gemini, DeepSeek and server keys. */
+    fun putSecret(name: String, value: String) = put(name, value.trim())
+    fun secret(name: String): String? = get(name)
+    fun removeSecret(name: String) = prefs.edit().remove(name).apply()
+
     /** The bridge bearer token, created on first use. */
     fun bridgeToken(): String = get(BRIDGE_TOKEN) ?: rotateBridgeToken()
 

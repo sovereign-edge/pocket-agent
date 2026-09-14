@@ -24,7 +24,6 @@ import com.anthropic.models.beta.messages.BetaWebSearchTool20260209
 import com.anthropic.models.beta.messages.MessageCreateParams
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
@@ -33,26 +32,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.jvm.optionals.getOrNull
 
-sealed interface AgentEvent {
-    data class TextDelta(val text: String) : AgentEvent
-    data class ThinkingDelta(val text: String) : AgentEvent
-    data class ToolCall(val id: String, val name: String, val summary: String) : AgentEvent
-    data class ToolResult(val id: String, val status: ToolStatus, val preview: String) : AgentEvent
-    data class WebActivity(val detail: String) : AgentEvent
-    data class Notice(val text: String) : AgentEvent
-}
-
-enum class ToolStatus { RUNNING, OK, ERROR, DENIED }
-
-fun interface Approver {
-    suspend fun approve(tool: AgentTool, summary: String, allowForTask: Boolean): ApprovalDecision
-}
-
 /**
- * The agent loop: streams a turn, runs client tools (asking the [Approver] where the risk policy says so), and
- * repeats until Claude ends its turn. History is append-only; a turn that can't be completed cleanly (refusal,
- * cancellation, error, length limit) is rolled back as a whole so the conversation is never left with an unanswered
- * tool call.
+ * The Claude agent loop: streams a turn, runs client tools through the shared [ToolGate], and repeats until Claude
+ * ends its turn. History is append-only; a turn that can't be completed cleanly (refusal, cancellation, error, length
+ * limit) is rolled back as a whole so the conversation is never left with an unanswered tool call.
  */
 class AgentLoop(
     private val client: AnthropicClient,
@@ -61,12 +44,12 @@ class AgentLoop(
     private val systemPrompt: String,
     tools: List<AgentTool>,
     private val webTools: Boolean,
-    private val mode: RunMode,
-    private val approver: Approver?,
-) {
+    mode: RunMode,
+    approver: Approver?,
+) : AgentSession {
     private val history = mutableListOf<BetaMessageParam>()
     private val byName = tools.associateBy { it.name }
-    private val allowedForTask = mutableSetOf<String>()
+    private val gate = ToolGate(mode, approver)
     private val mapper = ObjectMapper()
 
     // Sorted so the tool block of the prompt is byte-identical on every request and stays cached.
@@ -87,13 +70,12 @@ class AgentLoop(
             .build()
     }
 
-    /** Sends one user message and runs the agent until it finishes. Returns the final reply text. */
-    suspend fun send(text: String, images: List<ByteArray> = emptyList(), emit: suspend (AgentEvent) -> Unit): String =
+    override suspend fun send(text: String, images: List<ByteArray>, emit: suspend (AgentEvent) -> Unit): String =
         withContext(Dispatchers.IO) {
             val mark = history.size
             val blocks = images.map { BetaContentBlockParam.ofImage(jpegBlock(it)) } + BetaContentBlockParam.ofText(text)
             history += userMessage(blocks)
-            allowedForTask.clear()
+            gate.startTask()
             try {
                 for (step in 0 until MAX_STEPS) {
                     ensureActive()
@@ -229,46 +211,10 @@ class AgentLoop(
 
     private suspend fun runTools(uses: List<BetaToolUseBlock>, emit: suspend (AgentEvent) -> Unit): List<BetaContentBlockParam> =
         uses.map { use ->
-            val tool = byName[use.name()]
             val input: JsonNode = runCatching { use._input().convert(JsonNode::class.java) }.getOrNull() ?: mapper.createObjectNode()
-            val (output, status) = if (tool == null) {
-                ToolOutput.error("Unknown tool ${use.name()}.") to ToolStatus.ERROR
-            } else {
-                val summary = runCatching { tool.summarize(input) }.getOrDefault(tool.name)
-                emit(AgentEvent.ToolCall(use.id(), tool.name, summary))
-                val decision = decide(tool, summary)
-                if (decision == ApprovalDecision.DENY) {
-                    ToolOutput.error(denial()) to ToolStatus.DENIED
-                } else {
-                    if (decision == ApprovalDecision.FOR_TASK) allowedForTask += tool.name
-                    val result = try {
-                        tool.run(input)
-                    } catch (c: CancellationException) {
-                        throw c
-                    } catch (e: Exception) {
-                        ToolOutput.error("${tool.name} failed: ${e.message ?: e.javaClass.simpleName}")
-                    }
-                    result to if (result.isError) ToolStatus.ERROR else ToolStatus.OK
-                }
-            }
-            emit(AgentEvent.ToolResult(use.id(), status, output.text.take(400)))
+            val output = gate.execute(use.id(), byName[use.name()], use.name(), input, emit)
             BetaContentBlockParam.ofToolResult(toolResult(use.id(), output))
         }
-
-    private suspend fun decide(tool: AgentTool, summary: String): ApprovalDecision = when {
-        tool.risk == Risk.READ -> ApprovalDecision.ONCE
-        mode != RunMode.INTERACTIVE -> ApprovalDecision.DENY
-        tool.risk == Risk.SELF -> ApprovalDecision.ONCE
-        !tool.alwaysConfirm && tool.name in allowedForTask -> ApprovalDecision.ONCE
-        approver == null -> ApprovalDecision.DENY
-        else -> approver.approve(tool, summary, allowForTask = !tool.alwaysConfirm)
-    }
-
-    private fun denial(): String = if (mode == RunMode.INTERACTIVE) {
-        "The user declined this action. Don't retry it; ask what they would like instead."
-    } else {
-        "Not run: nobody is present to approve actions in this run. Describe what you would do instead."
-    }
 
     private fun toolResult(id: String, output: ToolOutput): BetaToolResultBlockParam {
         val blocks = buildList {

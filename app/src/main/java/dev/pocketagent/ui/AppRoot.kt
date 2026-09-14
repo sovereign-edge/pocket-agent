@@ -41,7 +41,7 @@ fun AppRoot(app: PocketAgentApp, voice: Voice, assistLaunch: MutableState<Boolea
         else -> lightColorScheme()
     }
     MaterialTheme(colorScheme = colors) {
-        var tab by rememberSaveable { mutableStateOf(if (app.secrets.hasApiKey()) Tab.CHAT else Tab.SETTINGS) }
+        var tab by rememberSaveable { mutableStateOf(if (app.factory.setupProblem() == null) Tab.CHAT else Tab.SETTINGS) }
         if (assistLaunch.value) tab = Tab.CHAT
         Scaffold(
             bottomBar = {

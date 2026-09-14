@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "PocketAgent"
-include(":app")
+include(":app", ":llama")

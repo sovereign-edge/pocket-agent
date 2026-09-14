@@ -37,6 +37,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import dev.pocketagent.PocketAgentApp
+import dev.pocketagent.flavor.Flavor
+import dev.pocketagent.flavor.ModelSettingsSection
 import dev.pocketagent.agent.ToolGroup
 import dev.pocketagent.device.AgentAccessibilityService
 import dev.pocketagent.device.NotificationCaptureService
@@ -62,10 +64,6 @@ fun SettingsScreen(app: PocketAgentApp, voice: Voice, onSecureWindowChanged: (Bo
         refresh++
         onPauseOrDispose { }
     }
-    var keyInput by remember { mutableStateOf("") }
-    var hasKey by remember(refresh) { mutableStateOf(app.secrets.hasApiKey()) }
-    var model by remember { mutableStateOf(settings.model) }
-    var effort by remember { mutableStateOf(settings.effort) }
     var instructions by remember { mutableStateOf(settings.customInstructions) }
     var confirmWipe by remember { mutableStateOf(false) }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { refresh++ }
@@ -77,55 +75,9 @@ fun SettingsScreen(app: PocketAgentApp, voice: Voice, onSecureWindowChanged: (Bo
 
         BridgeSection(app)
 
-        Heading("Claude API (optional standalone mode)")
-        Text(
-            "Lets Pocket Agent's own chat, memory and automations run without your computer. Billed per token through a Claude Console API key.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        if (hasKey) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("API key saved, encrypted by the phone's Keystore.", Modifier.weight(1f))
-                TextButton(onClick = {
-                    app.secrets.clearApiKey()
-                    app.factory.forgetClient()
-                    hasKey = false
-                }) { Text("Remove") }
-            }
-        } else {
-            OutlinedTextField(
-                value = keyInput,
-                onValueChange = { keyInput = it },
-                label = { Text("Anthropic API key") },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Button(enabled = keyInput.startsWith("sk-ant-"), onClick = {
-                app.secrets.putApiKey(keyInput)
-                app.factory.forgetClient()
-                keyInput = ""
-                hasKey = true
-            }) { Text("Save key") }
-        }
-        OutlinedTextField(
-            value = model,
-            onValueChange = {
-                model = it
-                settings.model = it
-            },
-            label = { Text("Model") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Text("Effort (higher is more thorough, slower and costs more)", style = MaterialTheme.typography.bodySmall)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            dev.pocketagent.Settings.EFFORTS.forEach { level ->
-                FilterChip(selected = effort == level, onClick = {
-                    effort = level
-                    settings.effort = level
-                }, label = { Text(level) })
-            }
-        }
+        ModelSettingsSection(app)
+
+        Heading("Instructions")
         OutlinedTextField(
             value = instructions,
             onValueChange = {
@@ -136,7 +88,7 @@ fun SettingsScreen(app: PocketAgentApp, voice: Voice, onSecureWindowChanged: (Bo
             modifier = Modifier.fillMaxWidth(),
             minLines = 3,
         )
-        Text("Model, effort and instructions apply from the next new chat.", style = MaterialTheme.typography.bodySmall)
+        Text("Model changes and instructions apply from the next new chat.", style = MaterialTheme.typography.bodySmall)
 
         Heading("Capabilities")
         ToolGroup.entries.forEach { group ->
@@ -203,13 +155,7 @@ fun SettingsScreen(app: PocketAgentApp, voice: Voice, onSecureWindowChanged: (Bo
             settings.secureWindow = it
             onSecureWindowChanged(it)
         }
-        Text(
-            "What leaves the phone: your messages to the agent, the tool results it reads (which can include SMS, " +
-                "notifications, calendar entries and screenshots), your memory and skill index, and web searches, all " +
-                "sent only to Anthropic's API over TLS. There is no other server, analytics, or Google Play Services " +
-                "dependency. Everything else stays in this app's private storage.",
-            style = MaterialTheme.typography.bodySmall,
-        )
+        Text(Flavor.DATA_FLOW_TEXT, style = MaterialTheme.typography.bodySmall)
         Button(onClick = { confirmWipe = true }) { Text("Wipe all agent data") }
     }
 
@@ -222,7 +168,6 @@ fun SettingsScreen(app: PocketAgentApp, voice: Voice, onSecureWindowChanged: (Bo
                 TextButton(onClick = {
                     app.wipeEverything()
                     confirmWipe = false
-                    hasKey = false
                     refresh++
                 }) { Text("Wipe") }
             },
