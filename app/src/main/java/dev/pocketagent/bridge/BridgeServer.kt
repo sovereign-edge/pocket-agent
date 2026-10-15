@@ -73,7 +73,9 @@ class BridgeServer(
                     finish()
                 }
             }
-            mcpStreamableHttp { mcpServer }
+            // The SDK's DNS-rebinding guard allows only localhost by default and rejected every request addressed to
+            // the Tailscale address with 403 "Invalid Host". Allow exactly the address we are bound to, plus loopback.
+            mcpStreamableHttp(allowedHosts = listOf(host, "127.0.0.1", "localhost", "[::1]")) { mcpServer }
         }.start(wait = false)
     }
 
