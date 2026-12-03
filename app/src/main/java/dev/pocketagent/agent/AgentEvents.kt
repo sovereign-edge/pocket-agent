@@ -36,7 +36,18 @@ interface ModelProvider {
     /** Client-side tools this provider adds, e.g. a web fetch tool when the model has no server-side web tools. */
     fun extraTools(mode: RunMode): List<AgentTool> = emptyList()
 
-    fun newSession(mode: RunMode, systemPrompt: String, tools: List<AgentTool>, webEnabled: Boolean, approver: Approver?): AgentSession
+    /**
+     * How unattended and sub-agent runs can use the web, as a clause for their prompt ("on the web you can ..."), or
+     * null when they can't. Nobody watches those runs, and text they read (an SMS, a notification) could ask them to
+     * open a URL that carries private data away, so no provider lets them open pages.
+     */
+    fun backgroundWebNote(): String? = null
+
+    /**
+     * [isEnabled] is the live capability switch (already false for [blockedToolGroups]). Sessions ask it before every
+     * request and every tool call, so switching a capability off takes effect in a running chat.
+     */
+    fun newSession(mode: RunMode, systemPrompt: String, tools: List<AgentTool>, isEnabled: (ToolGroup) -> Boolean, approver: Approver?): AgentSession
 
     /** A user-facing explanation for a failure that escaped a session. */
     fun describeError(e: Exception): String = "Error: ${e.message ?: e.javaClass.simpleName}"

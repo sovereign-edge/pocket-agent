@@ -7,12 +7,14 @@ import com.anthropic.errors.AnthropicServiceException
 import com.anthropic.errors.RateLimitException
 import com.anthropic.errors.UnauthorizedException
 import dev.pocketagent.PocketAgentApp
+import dev.pocketagent.Settings
 import dev.pocketagent.agent.AgentLoop
 import dev.pocketagent.agent.AgentSession
 import dev.pocketagent.agent.AgentTool
 import dev.pocketagent.agent.Approver
 import dev.pocketagent.agent.ModelProvider
 import dev.pocketagent.agent.RunMode
+import dev.pocketagent.agent.ToolGroup
 
 /** Build-flavor entry point: the `claude` flavor reaches Claude through the Anthropic API. */
 object Flavor {
@@ -33,6 +35,7 @@ class ClaudeModelProvider(private val app: PocketAgentApp) : ModelProvider {
     private var cachedClient: Pair<String, AnthropicClient>? = null
 
     /** The only model client in this flavor, and it only talks to api.anthropic.com. */
+    @Synchronized
     private fun client(): AnthropicClient? {
         val key = app.secrets.apiKey() ?: return null
         cachedClient?.let { (cachedKey, client) -> if (cachedKey == key) return client }
@@ -42,17 +45,22 @@ class ClaudeModelProvider(private val app: PocketAgentApp) : ModelProvider {
     override fun setupProblem(): String? =
         if (app.secrets.hasApiKey()) null else "Add your Anthropic API key in Settings first, or use Claude Code through the bridge."
 
-    override fun newSession(mode: RunMode, systemPrompt: String, tools: List<AgentTool>, webEnabled: Boolean, approver: Approver?): AgentSession {
-        val client = client() ?: throw IllegalStateException("No API key is configured.")
+    /** These runs get a few searches and no fetch: see [AgentLoop.buildParams]. */
+    override fun backgroundWebNote(): String = "on the web you can run a few searches but not open pages"
+
+    override fun newSession(mode: RunMode, systemPrompt: String, tools: List<AgentTool>, isEnabled: (ToolGroup) -> Boolean, approver: Approver?): AgentSession {
+        client() ?: throw IllegalStateException("No API key is configured.")
+        val settings = app.settings
         return AgentLoop(
-            client = client,
-            model = app.settings.model,
-            effort = if (mode == RunMode.SUBAGENT) "low" else app.settings.effort,
+            // Looked up on every request: a key saved since the last turn takes effect without losing the chat.
+            client = { client() ?: throw IllegalStateException("No API key is configured.") },
+            model = settings.model,
+            effort = if (mode == RunMode.SUBAGENT) "low" else Settings.effortFor(settings.model, settings.effort),
             systemPrompt = systemPrompt,
             tools = tools,
-            webTools = webEnabled,
             mode = mode,
             approver = approver,
+            isEnabled = isEnabled,
         )
     }
 
@@ -64,6 +72,7 @@ class ClaudeModelProvider(private val app: PocketAgentApp) : ModelProvider {
         else -> "Error: ${e.message ?: e.javaClass.simpleName}"
     }
 
+    @Synchronized
     override fun reset() {
         cachedClient?.second?.close()
         cachedClient = null

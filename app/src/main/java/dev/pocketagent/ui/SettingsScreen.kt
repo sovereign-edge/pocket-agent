@@ -25,6 +25,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -57,6 +58,18 @@ private val DATA_PERMISSIONS = listOf(
 
 @Composable
 fun SettingsScreen(app: PocketAgentApp, voice: Voice, onSecureWindowChanged: (Boolean) -> Unit) {
+    // A wipe resets every preference, so the whole screen is rebuilt from the stored values afterwards.
+    var wipes by remember { mutableIntStateOf(0) }
+    key(wipes) {
+        SettingsContent(app, voice, onSecureWindowChanged, onWiped = {
+            onSecureWindowChanged(app.settings.secureWindow)
+            wipes++
+        })
+    }
+}
+
+@Composable
+private fun SettingsContent(app: PocketAgentApp, voice: Voice, onSecureWindowChanged: (Boolean) -> Unit, onWiped: () -> Unit) {
     val context = LocalContext.current
     val settings = app.settings
     var refresh by remember { mutableIntStateOf(0) }
@@ -88,7 +101,7 @@ fun SettingsScreen(app: PocketAgentApp, voice: Voice, onSecureWindowChanged: (Bo
             modifier = Modifier.fillMaxWidth(),
             minLines = 3,
         )
-        Text("Model changes and instructions apply from the next new chat.", style = MaterialTheme.typography.bodySmall)
+        Text("Model changes and instructions apply from the next new chat. Switching a capability off applies right away; one switched on is available from the next new chat.", style = MaterialTheme.typography.bodySmall)
 
         Heading("Capabilities")
         ToolGroup.entries.forEach { group ->
@@ -168,7 +181,7 @@ fun SettingsScreen(app: PocketAgentApp, voice: Voice, onSecureWindowChanged: (Bo
                 TextButton(onClick = {
                     app.wipeEverything()
                     confirmWipe = false
-                    refresh++
+                    onWiped()
                 }) { Text("Wipe") }
             },
             dismissButton = { TextButton(onClick = { confirmWipe = false }) { Text("Cancel") } },

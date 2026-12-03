@@ -52,11 +52,13 @@ class AgentFactory(private val app: PocketAgentApp) {
 
     fun newSession(mode: RunMode, approver: Approver?, currentSession: () -> Long?): AgentSession {
         val blocked = provider.blockedToolGroups()
+        val settings = app.settings
         return provider.newSession(
             mode = mode,
             systemPrompt = systemPrompt(mode, blocked),
             tools = tools(mode, currentSession, blocked),
-            webEnabled = app.settings.isEnabled(ToolGroup.WEB) && ToolGroup.WEB !in blocked,
+            // Read live by the session, so switching a capability off takes effect in a running chat.
+            isEnabled = { group -> settings.isEnabled(group) && group !in blocked },
             approver = approver,
         )
     }
@@ -67,40 +69,37 @@ class AgentFactory(private val app: PocketAgentApp) {
      */
     fun bridgeTools(): List<AgentTool> {
         val s = app.settings
-        return buildList {
-            if (s.isEnabled(ToolGroup.PERSONAL)) addAll(
-                listOf(
-                    SearchContactsTool(app), ListSmsTool(app), SendSmsTool(app), ListCalendarEventsTool(app),
-                    CreateCalendarEventTool(app), ListCallLogTool(app), ListNotificationsTool(app),
-                )
-            )
-            if (s.isEnabled(ToolGroup.FILES)) addAll(listOf(ListFilesTool(app.workspace), ReadFileTool(app.workspace), WriteFileTool(app.workspace)))
-            if (s.isEnabled(ToolGroup.DEVICE)) addAll(listOf(DeviceStatusTool(app), ListAppsTool(app), OpenAppTool(app)))
-            if (s.isEnabled(ToolGroup.SCREEN)) addAll(
-                listOf(ReadScreenTool(), ScreenshotTool(), TapTool(), TypeTextTool(), ScrollTool(), SwipeTool(), GlobalActionTool())
-            )
-        }
+        return phoneTools(s::isEnabled) + if (s.isEnabled(ToolGroup.SCREEN)) screenTools() else emptyList()
     }
+
+    /** For tools that write the app's own data: refused after a wipe that happens once these tools exist. */
+    private fun guarded(tool: AgentTool, epoch: Int = app.dataEpoch): AgentTool = WipeGuarded(tool) { call -> app.ifCurrent(epoch, call) }
+
+    /** The phone tools shared by the in-app chat and the bridge. */
+    private fun phoneTools(on: (ToolGroup) -> Boolean): List<AgentTool> = buildList {
+        if (on(ToolGroup.PERSONAL)) addAll(
+            listOf(
+                SearchContactsTool(app), ListSmsTool(app), SendSmsTool(app), ListCalendarEventsTool(app),
+                CreateCalendarEventTool(app), ListCallLogTool(app), ListNotificationsTool(app),
+            )
+        )
+        if (on(ToolGroup.FILES)) addAll(listOf(ListFilesTool(app.workspace), ReadFileTool(app.workspace), guarded(WriteFileTool(app.workspace))))
+        if (on(ToolGroup.DEVICE)) addAll(listOf(DeviceStatusTool(app), ListAppsTool(app), OpenAppTool(app)))
+    }
+
+    private fun screenTools(): List<AgentTool> =
+        listOf(ReadScreenTool(), ScreenshotTool(), TapTool(), TypeTextTool(), ScrollTool(), SwipeTool(), GlobalActionTool())
 
     private fun tools(mode: RunMode, currentSession: () -> Long?, blocked: Set<ToolGroup>): List<AgentTool> {
         val s = app.settings
         fun on(group: ToolGroup) = s.isEnabled(group) && group !in blocked
         val all = buildList {
-            if (on(ToolGroup.PERSONAL)) addAll(
-                listOf(
-                    SearchContactsTool(app), ListSmsTool(app), SendSmsTool(app), ListCalendarEventsTool(app),
-                    CreateCalendarEventTool(app), ListCallLogTool(app), ListNotificationsTool(app),
-                )
-            )
-            if (on(ToolGroup.FILES)) addAll(listOf(ListFilesTool(app.workspace), ReadFileTool(app.workspace), WriteFileTool(app.workspace)))
-            if (on(ToolGroup.DEVICE)) addAll(listOf(DeviceStatusTool(app), ListAppsTool(app), OpenAppTool(app)))
-            if (on(ToolGroup.SCREEN) && mode == RunMode.INTERACTIVE) addAll(
-                listOf(ReadScreenTool(), ScreenshotTool(), TapTool(), TypeTextTool(), ScrollTool(), SwipeTool(), GlobalActionTool())
-            )
+            addAll(phoneTools(::on))
+            if (on(ToolGroup.SCREEN) && mode == RunMode.INTERACTIVE) addAll(screenTools())
             if (on(ToolGroup.MEMORY)) addAll(
-                listOf(MemoryTool(app.memory), SkillViewTool(app.skills), SkillManageTool(app.skills), SessionSearchTool(app.sessions, currentSession))
+                listOf(guarded(MemoryTool(app.memory)), SkillViewTool(app.skills), guarded(SkillManageTool(app.skills)), SessionSearchTool(app.sessions, currentSession))
             )
-            if (on(ToolGroup.AUTOMATION)) addAll(listOf(ListSchedulesTool(app.schedules), ManageScheduleTool(app.schedules, app.scheduler)))
+            if (on(ToolGroup.AUTOMATION)) addAll(listOf(ListSchedulesTool(app.schedules), guarded(ManageScheduleTool(app.schedules, app.scheduler))))
             if (on(ToolGroup.SUBAGENTS) && mode == RunMode.INTERACTIVE) add(DelegateTasksTool(this@AgentFactory))
             addAll(provider.extraTools(mode).filter { on(it.group) })
         }
@@ -110,9 +109,11 @@ class AgentFactory(private val app: PocketAgentApp) {
 
     private fun systemPrompt(mode: RunMode, blocked: Set<ToolGroup>): String = buildString {
         append(BASE_PROMPT)
+        // What these runs can do on the web differs by flavor, so the provider words it.
+        val tools = "You have read-only tools" + provider.backgroundWebNote()?.takeIf { webOn(blocked) }?.let { "; $it" }.orEmpty() + "."
         when (mode) {
-            RunMode.UNATTENDED -> append("\n\n").append(UNATTENDED_PROMPT)
-            RunMode.SUBAGENT -> append("\n\n").append(SUBAGENT_PROMPT)
+            RunMode.UNATTENDED -> append("\n\n").append(UNATTENDED_PROMPT.replace(TOOLS_SLOT, tools))
+            RunMode.SUBAGENT -> append("\n\n").append(SUBAGENT_PROMPT.replace(TOOLS_SLOT, tools))
             RunMode.INTERACTIVE -> Unit
         }
         app.settings.customInstructions.takeIf { it.isNotBlank() }?.let {
@@ -124,10 +125,17 @@ class AgentFactory(private val app: PocketAgentApp) {
         }
     }
 
+    private fun webOn(blocked: Set<ToolGroup>) = app.settings.isEnabled(ToolGroup.WEB) && ToolGroup.WEB !in blocked
+
+    /** Whether sub-agents can search the web in this build, for the delegate tool's description. */
+    internal fun subAgentsSearchWeb(): Boolean = provider.backgroundWebNote() != null
+
     suspend fun runSubAgent(task: String): String =
         newSession(RunMode.SUBAGENT, approver = null, currentSession = { null }).send(task) {}
 
     private companion object {
+        const val TOOLS_SLOT = "{{tools}}"
+
         val BASE_PROMPT = """
             You are Pocket Agent, a personal assistant running on the user's own phone: a Google Pixel with GrapheneOS, a privacy- and security-hardened Android. You act through the tools you are given: the user's messages, contacts, calendar, call log and notifications, a private file workspace, apps on the screen, and the web.
 
@@ -151,20 +159,20 @@ class AgentFactory(private val app: PocketAgentApp) {
 
         val UNATTENDED_PROMPT = """
             # This run
-            This is a scheduled automation running while nobody is watching. You have read-only tools. Do the task, then write a final report that will be shown as a notification: lead with what matters and keep it under 120 words. If the task calls for an action (sending, changing something), recommend it in the report instead of attempting it.
+            This is a scheduled automation running while nobody is watching. $TOOLS_SLOT Do the task, then write a final report that will be shown as a notification: lead with what matters and keep it under 120 words. If the task calls for an action (sending, changing something), recommend it in the report instead of attempting it.
         """.trimIndent()
 
         val SUBAGENT_PROMPT = """
             # This run
-            You are a sub-agent doing one research task for another agent, which will read your answer. You have read-only tools. Return a concise, factual result with the specific details you found (names, times, numbers, sources) and say clearly what you could not find.
+            You are a sub-agent doing one research task for another agent, which will read your answer. $TOOLS_SLOT Return a concise, factual result with the specific details you found (names, times, numbers, sources) and say clearly what you could not find.
         """.trimIndent()
     }
 }
 
 class DelegateTasksTool(private val factory: AgentFactory) : AgentTool(
     name = "delegate_tasks",
-    description = "Run up to 4 independent research tasks in parallel, each in a fresh read-only sub-agent (web, " +
-        "messages, calendar, notifications, files, past chats), and get all results back together. Use it when a " +
+    description = "Run up to 4 independent research tasks in parallel, each in a fresh read-only sub-agent (" +
+        (if (factory.subAgentsSearchWeb()) "web search, " else "") + "messages, calendar, notifications, files, past chats), and get all results back together. Use it when a " +
         "request splits into separate lookups. Sub-agents can't see this chat, so write each task with all the " +
         "context it needs.",
     group = ToolGroup.SUBAGENTS,

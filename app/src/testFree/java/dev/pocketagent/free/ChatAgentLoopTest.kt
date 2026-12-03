@@ -9,7 +9,9 @@ import dev.pocketagent.agent.RunMode
 import dev.pocketagent.agent.Schema
 import dev.pocketagent.agent.ToolGroup
 import dev.pocketagent.agent.ToolOutput
+import dev.pocketagent.agent.ToolStatus
 import dev.pocketagent.agent.str
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
@@ -96,6 +98,58 @@ class ChatAgentLoopTest {
 
         assertTrue(sent.isEmpty())
         assertTrue(agent.historyForTest()[2]["content"].asText().contains("declined"))
+    }
+
+    @Test
+    fun aCapabilitySwitchedOffMidChatIsRefusedAndLeavesTheNextRequest() {
+        var on = true
+        val backend = FakeBackend(listOf(call("echo", """{"text":"hi"}"""), reply("ok")))
+        val agent = ChatAgentLoop(backend, "system prompt", listOf(EchoTool()), RunMode.INTERACTIVE, approver = null, isEnabled = { on })
+        val statuses = mutableListOf<ToolStatus>()
+
+        // Switched off after the model has asked for the tool, before it runs.
+        runBlocking {
+            agent.send("go") {
+                if (it is AgentEvent.ToolCall) on = false
+                if (it is AgentEvent.ToolResult) statuses += it.status
+            }
+        }
+
+        assertEquals(1, backend.requests[0].tools.size())
+        assertEquals(listOf(ToolStatus.DENIED), statuses)
+        assertTrue(agent.historyForTest()[2]["content"].asText().contains("switched off"))
+        assertEquals(0, backend.requests[1].tools.size())
+    }
+
+    @Test
+    fun toolsThatRanStayOnRecordWhenALaterCallIsStopped() {
+        val twoCalls = ChatTurn("", "", listOf(ToolCallData("c1", "echo", """{"text":"hi"}"""), ToolCallData("c2", "stop", "{}")), "tool_calls")
+        val stopTool = object : AgentTool("stop", "Never finishes.", ToolGroup.DEVICE, Risk.READ) {
+            override val properties = emptyMap<String, Map<String, Any>>()
+            override suspend fun run(input: JsonNode): ToolOutput = throw CancellationException("Stopped.")
+        }
+        val agent = loop(FakeBackend(listOf(twoCalls)), EchoTool(), stopTool)
+
+        assertThrows(CancellationException::class.java) { runBlocking { agent.send("go") {} } }
+
+        val history = agent.historyForTest()
+        assertEquals(listOf("user", "assistant", "tool", "tool"), history.map { it["role"].asText() })
+        assertEquals("echo:hi", history[2]["content"].asText())
+        assertEquals("c2", history[3]["tool_call_id"].asText())
+        assertTrue(history[3]["content"].asText().contains("stopped before"))
+    }
+
+    @Test
+    fun aRoundStoppedBeforeAnyToolRanIsRolledBackWhole() {
+        val stopTool = object : AgentTool("stop", "Never finishes.", ToolGroup.DEVICE, Risk.READ) {
+            override val properties = emptyMap<String, Map<String, Any>>()
+            override suspend fun run(input: JsonNode): ToolOutput = throw CancellationException("Stopped.")
+        }
+        val agent = loop(FakeBackend(listOf(call("stop", "{}"))), stopTool)
+
+        assertThrows(CancellationException::class.java) { runBlocking { agent.send("go") {} } }
+
+        assertTrue(agent.historyForTest().isEmpty())
     }
 
     @Test

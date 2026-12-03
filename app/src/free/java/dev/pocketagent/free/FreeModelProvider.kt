@@ -95,9 +95,15 @@ class FreeModelProvider(private val app: PocketAgentApp) : ModelProvider {
 
     override fun blockedToolGroups(): Set<ToolGroup> = settings.backend?.let(BackendPolicy::blockedToolGroups) ?: emptySet()
 
-    override fun extraTools(mode: RunMode): List<AgentTool> = listOf(FetchUrlTool(http))
+    /**
+     * fetch_url runs without asking, so only a watched chat gets it. In an automation or sub-agent, text the run reads
+     * (an SMS, a notification) could ask it to fetch a URL that carries private data away. The Claude flavor limits
+     * those runs to a few searches for the same reason; this flavor has no search tool, so they have no web access.
+     */
+    override fun extraTools(mode: RunMode): List<AgentTool> =
+        if (mode == RunMode.INTERACTIVE) listOf(FetchUrlTool(http)) else emptyList()
 
-    override fun newSession(mode: RunMode, systemPrompt: String, tools: List<AgentTool>, webEnabled: Boolean, approver: Approver?): AgentSession {
+    override fun newSession(mode: RunMode, systemPrompt: String, tools: List<AgentTool>, isEnabled: (ToolGroup) -> Boolean, approver: Approver?): AgentSession {
         setupProblem()?.let { throw IllegalStateException(it) }
         val backendKind = settings.backend!!
         val backend: ChatBackend = when (backendKind) {
@@ -111,7 +117,7 @@ class FreeModelProvider(private val app: PocketAgentApp) : ModelProvider {
             Backend.DEEPSEEK -> HttpChatBackend(http, OpenAiEndpoint.deepSeek(app.secrets.secret(DEEPSEEK_KEY)!!, selectedModel()!!.deepSeekModelId!!))
         }
         val maxTokens = if (backendKind == Backend.ON_DEVICE) ON_DEVICE_MAX_TOKENS else 8192
-        return ChatAgentLoop(backend, systemPrompt, tools, mode, approver, maxTokens)
+        return ChatAgentLoop(backend, systemPrompt, tools, mode, approver, maxTokens, isEnabled)
     }
 
     private fun serverEndpoint(): OpenAiEndpoint = when (settings.serverKind) {

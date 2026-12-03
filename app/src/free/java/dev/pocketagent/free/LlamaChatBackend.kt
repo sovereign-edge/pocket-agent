@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import dev.pocketagent.agent.AgentEvent
 import dev.pocketagent.llama.LlamaEngine
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -49,7 +50,8 @@ class LlamaChatBackend(
         val events = Channel<AgentEvent>(Channel.UNLIMITED)
         val forwarder = launch { for (event in events) emit(event) }
         var finished = false
-        val canceller = launch {
+        // Undispatched, so the watcher is already waiting before the first blocking call.
+        val canceller = launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 awaitCancellation()
             } finally {

@@ -3,6 +3,7 @@ package dev.pocketagent.free
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import dev.pocketagent.agent.AgentEvent
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -211,7 +212,8 @@ class HttpChatBackend(private val http: OkHttpClient, private val endpoint: Open
             .build()
         val call = http.newCall(httpRequest)
         // Cancelling the call is the only way to interrupt the blocking read when the user taps Stop.
-        val canceller = launch {
+        // Undispatched, so the watcher is already waiting before the first blocking call.
+        val canceller = launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 awaitCancellation()
             } finally {

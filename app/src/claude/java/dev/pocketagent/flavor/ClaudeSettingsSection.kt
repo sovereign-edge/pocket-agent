@@ -67,6 +67,12 @@ fun ModelSettingsSection(app: PocketAgentApp) {
         onValueChange = {
             model = it
             settings.model = it
+            // Don't leave a level selected that the new model would reject.
+            val fitting = Settings.effortFor(it.trim(), effort)
+            if (fitting != effort) {
+                effort = fitting
+                settings.effort = fitting
+            }
         },
         label = { Text("Model") },
         singleLine = true,
@@ -74,11 +80,12 @@ fun ModelSettingsSection(app: PocketAgentApp) {
     )
     Text("Effort (higher is more thorough, slower and costs more)", style = MaterialTheme.typography.bodySmall)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Settings.EFFORTS.forEach { level ->
+        Settings.effortsFor(model.trim()).forEach { level ->
             FilterChip(selected = effort == level, onClick = {
                 effort = level
                 settings.effort = level
             }, label = { Text(level) })
         }
     }
+    Text("A new key applies right away, in a running chat too. Model and effort apply from the next new chat.", style = MaterialTheme.typography.bodySmall)
 }

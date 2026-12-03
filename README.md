@@ -135,8 +135,8 @@ Keep the app's **Network** permission on (the GrapheneOS per-app toggle). A Pock
 | Area | Tools | Approval |
 |---|---|---|
 | Personal data | search contacts, list/send SMS, list/create calendar events, call log, recent notifications | Reading runs without asking. Sending an SMS asks **every** time. Creating an event asks. |
-| Files | list/read/write in the app's private workspace folder | Writes ask |
-| Web | Pocket Agent: Anthropic web search and web fetch (these run on Anthropic's servers). Free: `fetch_url`, which reads public pages and refuses local, private and Tailscale addresses | No prompt |
+| Files | list/read/write in `Android/data/<application id>/files/workspace` (`com.sovereignedge.pocketagent`; Free adds `.free`, debug builds add `.debug`) | Writes ask |
+| Web | Pocket Agent: Anthropic web search and web fetch (these run on Anthropic's servers). Free: `fetch_url`, which reads public pages and refuses local, private and Tailscale addresses | No prompt. Automations and sub-agents get a few searches and no fetch in Pocket Agent, and no web access in Free. |
 | Device | status, list apps, open app | Opening an app asks |
 | Screen control | read screen, screenshot, tap, type, scroll, swipe, back/home | Every action asks. You can choose "allow for this task" per tool. |
 | Memory | `memory` (MEMORY.md / USER.md), `skill_view`, `skill_manage`, `session_search` | Memory and skill writes run without asking in a live chat, and are refused in unattended runs |

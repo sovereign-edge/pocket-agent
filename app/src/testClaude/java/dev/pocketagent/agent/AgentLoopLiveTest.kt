@@ -46,17 +46,17 @@ class AgentLoopLiveTest {
         val saved = mutableListOf<String>()
         val approvals = mutableListOf<String>()
         val loop = AgentLoop(
-            client = client,
+            client = { client },
             model = "claude-opus-5",
             effort = "low",
             systemPrompt = "You are a test assistant. Keep answers to one short sentence.",
             tools = listOf(CodeWordTool(), SaveNoteTool(saved)),
-            webTools = false,
             mode = RunMode.INTERACTIVE,
             approver = { tool, summary, _ ->
                 approvals += "${tool.name}: $summary"
                 ApprovalDecision.DENY
             },
+            isEnabled = { it != ToolGroup.WEB },
         )
 
         val events = mutableListOf<AgentEvent>()

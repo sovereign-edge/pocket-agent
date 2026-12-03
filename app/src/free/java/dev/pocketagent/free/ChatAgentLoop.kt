@@ -10,6 +10,7 @@ import dev.pocketagent.agent.AgentTool
 import dev.pocketagent.agent.Approver
 import dev.pocketagent.agent.RunMode
 import dev.pocketagent.agent.ToolGate
+import dev.pocketagent.agent.ToolGroup
 import dev.pocketagent.agent.ToolOutput
 import dev.pocketagent.agent.ToolStatus
 import kotlinx.coroutines.Dispatchers
@@ -40,7 +41,8 @@ interface ChatBackend {
 /**
  * The free flavor's agent loop, shared by every [ChatBackend]: runs a turn, executes requested tools through the
  * same [ToolGate] approval policy as the Claude loop, and repeats until the model answers without tools. A turn that
- * can't finish cleanly is rolled back so history never ends on an unanswered tool call.
+ * can't finish cleanly is rolled back so history never ends on an unanswered tool call. The rollback stops at the last
+ * finished tool round: tools that already ran stay on record, so the model can't forget an action it took and repeat it.
  */
 class ChatAgentLoop(
     private val backend: ChatBackend,
@@ -49,16 +51,18 @@ class ChatAgentLoop(
     mode: RunMode,
     approver: Approver?,
     private val maxTokens: Int = 8192,
+    /** Asked before every request and every tool call, so switching a capability off takes effect in a running chat. */
+    private val isEnabled: (ToolGroup) -> Boolean = { true },
 ) : AgentSession {
     private val mapper = ObjectMapper()
     private val history = mutableListOf<ObjectNode>()
     private val byName = tools.associateBy { it.name }
-    private val gate = ToolGate(mode, approver)
+    private val gate = ToolGate(mode, approver, isEnabled)
 
     // Sorted and built once so the prompt prefix stays byte-identical, which lets servers and llama.cpp reuse their cache.
-    private val apiTools: ArrayNode = mapper.createArrayNode().apply {
-        tools.sortedBy { it.name }.forEach { tool ->
-            addObject().put("type", "function").putObject("function").apply {
+    private val apiTools: List<Pair<AgentTool, ObjectNode>> = tools.sortedBy { it.name }.map { tool ->
+        tool to mapper.createObjectNode().put("type", "function").apply {
+            putObject("function").apply {
                 put("name", tool.name)
                 put("description", tool.description)
                 putObject("parameters").apply {
@@ -70,30 +74,53 @@ class ChatAgentLoop(
         }
     }
 
+    /** The tools offered on the next request: those whose capability is still switched on. */
+    private fun enabledTools(): ArrayNode =
+        mapper.createArrayNode().apply { apiTools.forEach { (tool, api) -> if (isEnabled(tool.group)) add(api) } }
+
     override suspend fun send(text: String, images: List<ByteArray>, emit: suspend (AgentEvent) -> Unit): String =
         withContext(Dispatchers.IO) {
-            val mark = history.size
+            // Where a failed turn rolls back to. Moves forward past each tool round that has run.
+            var mark = history.size
+            var acted = false
             history += userMessage(text, if (backend.supportsImages) images else emptyList())
             gate.startTask()
             try {
                 for (step in 0 until MAX_STEPS) {
                     ensureActive()
-                    val request = ChatRequest(systemPrompt, mapper.createArrayNode().addAll(history), apiTools, maxTokens)
+                    val request = ChatRequest(systemPrompt, mapper.createArrayNode().addAll(history), enabledTools(), maxTokens)
                     val turn = backend.complete(request, emit)
                     val reply = turn.content.trim()
                     when {
                         turn.toolCalls.isNotEmpty() -> {
                             history += assistantMessage(turn)
-                            runTools(turn.toolCalls, emit)
+                            val answered = history.size
+                            val images = mutableListOf<Pair<String, ByteArray>>()
+                            try {
+                                runTools(turn.toolCalls, emit, images)
+                            } catch (t: Throwable) {
+                                // Stopped partway through the round (a Stop while a later action waited for approval,
+                                // say). What already ran stays on record; the calls that got no answer are closed so
+                                // the conversation is still valid for the next request.
+                                if (history.size > answered) {
+                                    turn.toolCalls.drop(history.size - answered).forEach { history += toolMessage(it.id, ToolGate.UNFINISHED) }
+                                    attachImages(images)
+                                    mark = history.size
+                                }
+                                throw t
+                            }
+                            attachImages(images)
+                            mark = history.size
+                            acted = true
                         }
                         turn.finishReason == "length" -> {
                             rollback(mark)
-                            emit(AgentEvent.Notice("The reply hit the length limit and was removed from the conversation. Try asking for less at once."))
+                            emit(AgentEvent.Notice("The reply hit the length limit. ${ToolGate.removed(acted)} Try asking for less at once."))
                             return@withContext reply
                         }
                         turn.finishReason == "content_filter" -> {
                             rollback(mark)
-                            emit(AgentEvent.Notice("The model's provider blocked this reply. It was removed from the conversation."))
+                            emit(AgentEvent.Notice("The model's provider blocked this reply. ${ToolGate.removed(acted)}"))
                             return@withContext ""
                         }
                         else -> {
@@ -113,8 +140,11 @@ class ChatAgentLoop(
 
     internal fun historyForTest(): List<ObjectNode> = history.toList()
 
-    private suspend fun runTools(calls: List<ToolCallData>, emit: suspend (AgentEvent) -> Unit) {
-        val images = mutableListOf<Pair<String, ByteArray>>()
+    /**
+     * Appends each call's result to the history as it finishes, so it is still there if a later call is cancelled.
+     * Images the tools returned are collected in [images] for [attachImages].
+     */
+    private suspend fun runTools(calls: List<ToolCallData>, emit: suspend (AgentEvent) -> Unit, images: MutableList<Pair<String, ByteArray>>) {
         for (call in calls) {
             val input = runCatching { mapper.readTree(call.arguments.ifBlank { "{}" }) }.getOrNull()
             val output = if (input == null || !input.isObject) {
@@ -132,9 +162,15 @@ class ChatAgentLoop(
                     text += "\n(An image was captured, but this model can't see images. Use read_screen for the screen's text instead.)"
                 }
             }
-            history += mapper.createObjectNode().put("role", "tool").put("tool_call_id", call.id).put("content", text)
+            history += toolMessage(call.id, text)
         }
-        // Tool messages must carry string content on every backend, so images follow as a user message.
+    }
+
+    private fun toolMessage(callId: String, text: String): ObjectNode =
+        mapper.createObjectNode().put("role", "tool").put("tool_call_id", callId).put("content", text)
+
+    /** Tool messages must carry string content on every backend, so images follow the round as a user message. */
+    private fun attachImages(images: List<Pair<String, ByteArray>>) {
         if (images.isNotEmpty()) {
             history += userMessage("Images returned by ${images.joinToString { it.first }}.", images.map { it.second })
         }

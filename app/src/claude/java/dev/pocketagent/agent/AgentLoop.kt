@@ -24,6 +24,7 @@ import com.anthropic.models.beta.messages.BetaWebSearchTool20260209
 import com.anthropic.models.beta.messages.MessageCreateParams
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
@@ -35,26 +36,30 @@ import kotlin.jvm.optionals.getOrNull
 /**
  * The Claude agent loop: streams a turn, runs client tools through the shared [ToolGate], and repeats until Claude
  * ends its turn. History is append-only; a turn that can't be completed cleanly (refusal, cancellation, error, length
- * limit) is rolled back as a whole so the conversation is never left with an unanswered tool call.
+ * limit) is rolled back so the conversation is never left with an unanswered tool call. The rollback stops at the last
+ * finished tool round: tools that already ran (a sent SMS, a written file) stay on record, so Claude can't forget an
+ * action it took and repeat it.
  */
 class AgentLoop(
-    private val client: AnthropicClient,
+    /** Asked on every request, so a chat keeps its history when the API key changes. */
+    private val client: () -> AnthropicClient,
     private val model: String,
     private val effort: String,
     private val systemPrompt: String,
     tools: List<AgentTool>,
-    private val webTools: Boolean,
-    mode: RunMode,
+    private val mode: RunMode,
     approver: Approver?,
+    /** Asked before every request and every tool call, so switching a capability off takes effect in a running chat. */
+    private val isEnabled: (ToolGroup) -> Boolean = { true },
 ) : AgentSession {
     private val history = mutableListOf<BetaMessageParam>()
     private val byName = tools.associateBy { it.name }
-    private val gate = ToolGate(mode, approver)
+    private val gate = ToolGate(mode, approver, isEnabled)
     private val mapper = ObjectMapper()
 
     // Sorted so the tool block of the prompt is byte-identical on every request and stays cached.
-    private val apiTools: List<BetaTool> = tools.sortedBy { it.name }.map { tool ->
-        BetaTool.builder()
+    private val apiTools: List<Pair<AgentTool, BetaTool>> = tools.sortedBy { it.name }.map { tool ->
+        tool to BetaTool.builder()
             .name(tool.name)
             .description(tool.description)
             .inputSchema(
@@ -72,7 +77,9 @@ class AgentLoop(
 
     override suspend fun send(text: String, images: List<ByteArray>, emit: suspend (AgentEvent) -> Unit): String =
         withContext(Dispatchers.IO) {
-            val mark = history.size
+            // Where a failed turn rolls back to. Moves forward past each tool round that has run.
+            var mark = history.size
+            var acted = false
             val blocks = images.map { BetaContentBlockParam.ofImage(jpegBlock(it)) } + BetaContentBlockParam.ofText(text)
             history += userMessage(blocks)
             gate.startTask()
@@ -85,19 +92,37 @@ class AgentLoop(
                     when (message.stopReason().getOrNull()) {
                         BetaStopReason.TOOL_USE -> {
                             history += assistantMessage(content)
-                            val results = runTools(content.mapNotNull { it.toolUse().getOrNull() }, emit)
+                            val uses = content.mapNotNull { it.toolUse().getOrNull() }
+                            val results = mutableListOf<BetaContentBlockParam>()
+                            try {
+                                runTools(uses, emit, results)
+                            } catch (t: Throwable) {
+                                // Stopped partway through the round (a Stop while a later action waited for approval,
+                                // say). What already ran stays on record; the calls that got no answer are closed so
+                                // the conversation is still valid for the next request.
+                                if (results.isNotEmpty()) {
+                                    uses.drop(results.size).forEach {
+                                        results += BetaContentBlockParam.ofToolResult(toolResult(it.id(), ToolOutput.error(ToolGate.UNFINISHED)))
+                                    }
+                                    history += userMessage(results)
+                                    mark = history.size
+                                }
+                                throw t
+                            }
                             history += userMessage(results)
+                            mark = history.size
+                            acted = true
                         }
                         BetaStopReason.PAUSE_TURN -> history += assistantMessage(content)
                         BetaStopReason.REFUSAL -> {
                             rollback(mark)
                             val category = message.stopDetails().getOrNull()?.category()?.getOrNull()?.toString()
-                            emit(AgentEvent.Notice("Claude declined this request${category?.let { " ($it)" }.orEmpty()}. It was removed from the conversation."))
+                            emit(AgentEvent.Notice("Claude declined this request${category?.let { " ($it)" }.orEmpty()}. ${ToolGate.removed(acted)}"))
                             return@withContext ""
                         }
                         BetaStopReason.MAX_TOKENS -> {
                             rollback(mark)
-                            emit(AgentEvent.Notice("The reply hit the length limit and was removed from the conversation. Try asking for less at once."))
+                            emit(AgentEvent.Notice("The reply hit the length limit. ${ToolGate.removed(acted)} Try asking for less at once."))
                             return@withContext reply
                         }
                         BetaStopReason.MODEL_CONTEXT_WINDOW_EXCEEDED -> {
@@ -138,10 +163,24 @@ class AgentLoop(
             .addBeta(FALLBACK_BETA)
             .fallbacksDefault()
             .apply {
-                apiTools.forEach { addTool(it) }
-                if (webTools) {
-                    addTool(BetaWebSearchTool20260209.builder().build())
-                    addTool(BetaWebFetchTool20260209.builder().build())
+                apiTools.forEach { (tool, api) -> if (isEnabled(tool.group)) addTool(api) }
+                if (isEnabled(ToolGroup.WEB)) {
+                    if (mode == RunMode.INTERACTIVE) {
+                        addTool(BetaWebSearchTool20260209.builder().build())
+                        addTool(BetaWebFetchTool20260209.builder().build())
+                    } else {
+                        // Server tools run inside the API call and never reach the approver. With nobody watching,
+                        // text the run reads (an SMS, a notification) could ask it to fetch a URL that carries
+                        // private data away, so these runs get a few searches and no fetch. The searches are called
+                        // directly (not from the code-execution sandbox) so the limit counts across the whole run,
+                        // not afresh on each request.
+                        addTool(
+                            BetaWebSearchTool20260209.builder()
+                                .maxUses(UNATTENDED_SEARCHES)
+                                .addAllowedCaller(BetaWebSearchTool20260209.AllowedCaller.DIRECT)
+                                .build()
+                        )
+                    }
                 }
             }
             .build()
@@ -154,10 +193,11 @@ class AgentLoop(
     private suspend fun streamOnce(emit: suspend (AgentEvent) -> Unit): BetaMessage {
         val params = buildParams()
         val accumulator = BetaMessageAccumulator.create()
-        val response = client.beta().messages().createStreaming(params)
+        val response = client().beta().messages().createStreaming(params)
         coroutineScope {
             // Closing the response is the only way to interrupt the blocking read when the user taps Stop.
-            val closer = launch {
+            // Undispatched, so the watcher is already waiting before the first blocking read.
+            val closer = launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
                     awaitCancellation()
                 } finally {
@@ -209,12 +249,14 @@ class AgentLoop(
         }
     }
 
-    private suspend fun runTools(uses: List<BetaToolUseBlock>, emit: suspend (AgentEvent) -> Unit): List<BetaContentBlockParam> =
-        uses.map { use ->
+    /** Appends each call's result to [results] as it finishes, so the caller still has them if a later call is cancelled. */
+    private suspend fun runTools(uses: List<BetaToolUseBlock>, emit: suspend (AgentEvent) -> Unit, results: MutableList<BetaContentBlockParam>) {
+        for (use in uses) {
             val input: JsonNode = runCatching { use._input().convert(JsonNode::class.java) }.getOrNull() ?: mapper.createObjectNode()
             val output = gate.execute(use.id(), byName[use.name()], use.name(), input, emit)
-            BetaContentBlockParam.ofToolResult(toolResult(use.id(), output))
+            results += BetaContentBlockParam.ofToolResult(toolResult(use.id(), output))
         }
+    }
 
     private fun toolResult(id: String, output: ToolOutput): BetaToolResultBlockParam {
         val blocks = buildList {
@@ -248,6 +290,7 @@ class AgentLoop(
     private companion object {
         const val MAX_STEPS = 80
         const val MAX_TOKENS = 64_000L
+        const val UNATTENDED_SEARCHES = 5L
         const val FALLBACK_BETA = "server-side-fallback-2026-07-01"
     }
 }
