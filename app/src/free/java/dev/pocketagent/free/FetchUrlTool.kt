@@ -89,7 +89,7 @@ class FetchUrlTool(http: OkHttpClient) : AgentTool(
         private const val MAX_REDIRECTS = 5
         private const val MAX_BYTES = 2L * 1024 * 1024
         private const val MAX_CHARS = 20_000
-        private const val USER_AGENT = "PocketAgent/0.2 (+https://github.com/frenchtoastbig7-ux/pocket-agent)"
+        private const val USER_AGENT = "PocketAgent/0.2 (+https://github.com/sovereign-edge/pocket-agent)"
         private val LOCAL_SUFFIXES = listOf(".local", ".lan", ".internal", ".home.arpa", ".ts.net", ".localhost")
 
         private val DROP_BLOCKS = Regex("<(script|style|noscript|svg|template|head)\\b.*?</\\1>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
