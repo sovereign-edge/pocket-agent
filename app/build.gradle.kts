@@ -97,7 +97,7 @@ dependencies {
     "claudeImplementation"("com.anthropic:anthropic-java:2.62.0")
     "freeImplementation"(project(":llama"))
     "freeImplementation"("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("com.fasterxml.jackson.core:jackson-databind:2.19.4")
+    implementation("com.fasterxml.jackson.core:jackson-databind:2.22.4")
     implementation("org.jetbrains.kotlin:kotlin-reflect:2.4.20")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
