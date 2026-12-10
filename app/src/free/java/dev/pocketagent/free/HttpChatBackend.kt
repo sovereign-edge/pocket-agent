@@ -125,6 +125,9 @@ class ChatStreamAccumulator(inlineThinkTags: Boolean) {
     private class PendingCall(var id: String?, var name: String?, val arguments: StringBuilder = StringBuilder())
 
     private val calls = sortedMapOf<Int, PendingCall>()
+
+    /** Where a reported `index` currently points, for servers that reuse one index for several calls. */
+    private val slots = HashMap<Int, Int>()
     private val splitter = if (inlineThinkTags) ThinkTagSplitter() else null
 
     fun accept(chunk: JsonNode, onText: (String) -> Unit, onReasoning: (String) -> Unit) {
@@ -149,8 +152,19 @@ class ChatStreamAccumulator(inlineThinkTags: Boolean) {
         for (call in delta.path("tool_calls")) {
             val id = call.path("id").takeIf { it.isTextual }?.asText()?.takeIf { it.isNotEmpty() }
             val index = when {
-                call.path("index").canConvertToInt() -> call.path("index").asInt()
-                id != null -> calls.entries.firstOrNull { it.value.id == id }?.key ?: calls.size
+                call.path("index").canConvertToInt() -> {
+                    val reported = call.path("index").asInt()
+                    var slot = slots[reported] ?: reported
+                    // Some Ollama builds send every call with index 0. A new id on a slot that already has
+                    // one is another call, not more of the first; later id-less deltas for that index follow it.
+                    val taken = calls[slot]?.id
+                    if (id != null && taken != null && taken != id) {
+                        slot = calls.entries.firstOrNull { it.value.id == id }?.key ?: (calls.lastKey() + 1)
+                    }
+                    slots[reported] = slot
+                    slot
+                }
+                id != null -> calls.entries.firstOrNull { it.value.id == id }?.key ?: (if (calls.isEmpty()) 0 else calls.lastKey() + 1)
                 calls.isEmpty() -> 0
                 else -> calls.lastKey()
             }
@@ -228,17 +242,26 @@ class HttpChatBackend(private val http: OkHttpClient, private val endpoint: Open
                 val pieces = mutableListOf<AgentEvent>()
                 val onText: (String) -> Unit = { pieces += AgentEvent.TextDelta(it) }
                 val onReasoning: (String) -> Unit = { pieces += AgentEvent.ThinkingDelta(it) }
+                var done = false
                 while (true) {
                     val line = source.readUtf8Line() ?: break
                     if (!line.startsWith("data:")) continue // blank lines and ": keep-alive" comments
                     val data = line.substring(5).trim()
-                    if (data == "[DONE]") break
+                    if (data == "[DONE]") {
+                        done = true
+                        break
+                    }
                     if (data.isEmpty()) continue
                     val chunk = runCatching { mapper.readTree(data) }.getOrNull() ?: continue
                     chunk.path("error").takeIf { it.isObject || it.isTextual }?.let { throw BackendHttpException(response.code, it.toString()) }
                     accumulator.accept(chunk, onText, onReasoning)
                     pieces.forEach { emit(it) }
                     pieces.clear()
+                }
+                // A body that just stops is a dropped connection, not a reply: without [DONE] or a finish reason
+                // the text may be cut short and a tool call may be missing arguments.
+                if (!done && accumulator.finishReason == null) {
+                    throw IOException("The connection closed before the reply was complete.")
                 }
                 accumulator.finish(onText, onReasoning)
                 pieces.forEach { emit(it) }

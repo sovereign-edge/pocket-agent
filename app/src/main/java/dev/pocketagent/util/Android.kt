@@ -14,13 +14,15 @@ import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 
 /**
  * Replaces the file's contents in one step: the text goes to a sibling temp file, is synced to storage, then renamed
  * over the original. If anything fails on the way, the previous contents are still there.
  */
 fun File.writeTextAtomic(text: String) {
-    val tmp = File(parentFile, "$name.tmp")
+    // A staging file of its own for each call: two writers to the same file must not share one.
+    val tmp = File(parentFile, "$name.${UUID.randomUUID()}.tmp")
     try {
         tmp.outputStream().use { out ->
             out.write(text.toByteArray(Charsets.UTF_8))

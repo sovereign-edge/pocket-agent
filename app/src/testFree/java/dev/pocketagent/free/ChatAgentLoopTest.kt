@@ -13,7 +13,11 @@ import dev.pocketagent.agent.ToolStatus
 import dev.pocketagent.agent.str
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -162,6 +166,53 @@ class ChatAgentLoopTest {
 
         assertTrue(agent.historyForTest().isEmpty())
         assertTrue(notices.single().contains("length limit"))
+    }
+
+    @Test
+    fun aCutOffTurnDoesNotRunItsToolCalls() {
+        for (reason in listOf("length", "content_filter")) {
+            // The arguments never arrived, so the call would run as echo({}) if it were dispatched.
+            val backend = FakeBackend(listOf(ChatTurn("", "", listOf(ToolCallData("c1", "echo", "")), reason)))
+            val ran = mutableListOf<String>()
+            val tool = object : AgentTool("echo", "Echoes text.", ToolGroup.DEVICE, Risk.READ) {
+                override val properties = mapOf("text" to Schema.str("Text"))
+                override suspend fun run(input: JsonNode): ToolOutput = ToolOutput("ran").also { ran += reason }
+            }
+            val agent = loop(backend, tool)
+            val notices = mutableListOf<String>()
+
+            runBlocking { agent.send("go") { if (it is AgentEvent.Notice) notices += it.text } }
+
+            assertTrue(reason, ran.isEmpty())
+            assertTrue(reason, agent.historyForTest().isEmpty())
+            assertEquals(reason, 1, notices.size)
+        }
+    }
+
+    private fun streamBackend(body: String) = HttpChatBackend(
+        OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(body.toResponseBody("text/event-stream".toMediaType())).build()
+        }.build(),
+        OpenAiEndpoint("test", "http://localhost:11434/v1/", null, "m", ReasoningStyle.REASONING),
+    )
+
+    private fun complete(backend: HttpChatBackend) =
+        runBlocking { backend.complete(ChatRequest("sys", ObjectMapper().createArrayNode(), ObjectMapper().createArrayNode(), 64)) {} }
+
+    @Test
+    fun aStreamThatJustStopsIsAnErrorNotAReply() {
+        val toolDelta = """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"echo","arguments":""}}]}}]}"""
+        assertThrows(IOException::class.java) { complete(streamBackend("$toolDelta\n\n")) }
+        assertThrows(IOException::class.java) { complete(streamBackend("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n")) }
+    }
+
+    @Test
+    fun aStreamThatEndsProperlyIsAccepted() {
+        val text = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"
+        assertEquals("Hello", complete(streamBackend(text + "data: [DONE]\n\n")).content)
+        // No [DONE], but the server said the choice finished.
+        assertEquals("Hello", complete(streamBackend(text + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")).content)
     }
 
     @Test

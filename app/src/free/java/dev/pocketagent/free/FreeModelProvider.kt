@@ -19,6 +19,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -62,6 +63,10 @@ class FreeModelProvider(private val app: PocketAgentApp) : ModelProvider {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = HashMap<String, Job>()
+
+    /** Model keys whose files are being removed; no download may start for them until that is done. Guarded by [jobs]. */
+    private val removing = HashSet<String>()
+    private var wiping = false
     private var engine: Pair<String, LlamaEngine>? = null
 
     fun selectedModel(): CatalogModel? = settings.modelKey?.let(ModelCatalog::byKey)
@@ -177,8 +182,12 @@ class FreeModelProvider(private val app: PocketAgentApp) : ModelProvider {
     fun startDownload(model: CatalogModel) {
         val file = model.phoneGguf?.toModelFile() ?: return
         synchronized(jobs) {
-            if (jobs[model.key]?.isActive == true) return
+            if (wiping || model.key in removing) return
+            val previous = jobs[model.key]
+            if (previous?.isActive == true) return
             jobs[model.key] = scope.launch {
+                // A paused download may still be letting go of the .part file; two writers must never share it.
+                previous?.join()
                 setStatus(model.key, DownloadStatus(0, file.sizeBytes, running = true))
                 try {
                     downloader.download(file) { progress ->
@@ -199,7 +208,12 @@ class FreeModelProvider(private val app: PocketAgentApp) : ModelProvider {
 
     fun deleteModel(model: CatalogModel) {
         val file = model.phoneGguf?.toModelFile() ?: return
-        cancelDownload(model.key)
+        val unfinished = synchronized(jobs) {
+            jobs[model.key]?.takeUnless { it.isCompleted }?.also {
+                it.cancel()
+                removing += model.key
+            }
+        }
         synchronized(this) {
             if (engine?.first == model.key) {
                 engine?.second?.close()
@@ -208,6 +222,19 @@ class FreeModelProvider(private val app: PocketAgentApp) : ModelProvider {
         }
         downloader.delete(file)
         downloads.update { it - model.key }
+        // A download that was still winding down can write its .part file or its status once more after the lines
+        // above. Clear both again when it has really stopped, and only then allow a new download.
+        if (unfinished != null) {
+            scope.launch {
+                try {
+                    unfinished.join()
+                    downloader.delete(file)
+                    downloads.update { it - model.key }
+                } finally {
+                    synchronized(jobs) { removing -= model.key }
+                }
+            }
+        }
     }
 
     private fun setStatus(key: String, status: DownloadStatus) = downloads.update { it + (key to status) }
@@ -221,9 +248,23 @@ class FreeModelProvider(private val app: PocketAgentApp) : ModelProvider {
 
     override fun wipe() {
         reset()
-        synchronized(jobs) { jobs.values.forEach { it.cancel() } }
+        val unfinished = synchronized(jobs) {
+            jobs.values.filterNot { it.isCompleted }.onEach { it.cancel() }.also { if (it.isNotEmpty()) wiping = true }
+        }
         modelDir.deleteRecursively()
         downloads.value = emptyMap()
+        // As in deleteModel: sweep once more when the cancelled downloads have really stopped.
+        if (unfinished.isNotEmpty()) {
+            scope.launch {
+                try {
+                    unfinished.joinAll()
+                    modelDir.deleteRecursively()
+                    downloads.value = emptyMap()
+                } finally {
+                    synchronized(jobs) { wiping = false }
+                }
+            }
+        }
         settings.clear()
         listOf(GEMINI_KEY, DEEPSEEK_KEY, SERVER_KEY).forEach(app.secrets::removeSecret)
     }

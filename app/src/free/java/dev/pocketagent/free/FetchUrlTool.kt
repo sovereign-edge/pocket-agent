@@ -10,17 +10,21 @@ import dev.pocketagent.agent.UNTRUSTED_NOTE
 import dev.pocketagent.agent.str
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.InetAddress
+import java.net.Proxy
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 /**
  * Web access for models without server-side web tools: fetches a public page and returns its readable text.
  * Local and private network addresses are refused, so text the agent reads can't steer it at the user's router,
- * LAN devices or Tailscale peers. Redirects are followed manually so every hop is checked.
+ * LAN devices or Tailscale peers. Redirects are followed manually so every hop is checked, and the client only
+ * connects to addresses that passed the same check, directly and never through a proxy.
  */
 class FetchUrlTool(http: OkHttpClient) : AgentTool(
     name = "fetch_url",
@@ -33,6 +37,10 @@ class FetchUrlTool(http: OkHttpClient) : AgentTool(
         .callTimeout(20, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
+        // The addresses checked are the ones connected to: a second lookup could answer differently (DNS
+        // rebinding), and a proxy would connect on the tool's behalf without any check.
+        .dns(PublicOnlyDns)
+        .proxy(Proxy.NO_PROXY)
         .build()
 
     override val properties = mapOf("url" to Schema.str("Full http:// or https:// URL"))
@@ -75,14 +83,15 @@ class FetchUrlTool(http: OkHttpClient) : AgentTool(
         return null
     }
 
-    private fun isPrivate(address: InetAddress): Boolean {
-        if (address.isLoopbackAddress || address.isSiteLocalAddress || address.isLinkLocalAddress ||
-            address.isAnyLocalAddress || address.isMulticastAddress
-        ) return true
-        val b = address.address
-        // 100.64.0.0/10 (carrier-grade NAT, used by Tailscale) and fc00::/7 (unique local IPv6).
-        return (b.size == 4 && (b[0].toInt() and 0xFF) == 100 && (b[1].toInt() and 0xC0) == 64) ||
-            (b.size == 16 && (b[0].toInt() and 0xFE) == 0xFC)
+    /** Resolves like the system does, and refuses the host outright if any of its addresses is not public. */
+    private object PublicOnlyDns : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val addresses = Dns.SYSTEM.lookup(hostname)
+            if (addresses.isEmpty() || addresses.any(::isPrivate)) {
+                throw UnknownHostException("$hostname is a local or private network address.")
+            }
+            return addresses
+        }
     }
 
     companion object {
@@ -91,6 +100,16 @@ class FetchUrlTool(http: OkHttpClient) : AgentTool(
         private const val MAX_CHARS = 20_000
         private const val USER_AGENT = "PocketAgent/0.2 (+https://github.com/sovereign-edge/pocket-agent)"
         private val LOCAL_SUFFIXES = listOf(".local", ".lan", ".internal", ".home.arpa", ".ts.net", ".localhost")
+
+        internal fun isPrivate(address: InetAddress): Boolean {
+            if (address.isLoopbackAddress || address.isSiteLocalAddress || address.isLinkLocalAddress ||
+                address.isAnyLocalAddress || address.isMulticastAddress
+            ) return true
+            val b = address.address
+            // 100.64.0.0/10 (carrier-grade NAT, used by Tailscale) and fc00::/7 (unique local IPv6).
+            return (b.size == 4 && (b[0].toInt() and 0xFF) == 100 && (b[1].toInt() and 0xC0) == 64) ||
+                (b.size == 16 && (b[0].toInt() and 0xFE) == 0xFC)
+        }
 
         private val DROP_BLOCKS = Regex("<(script|style|noscript|svg|template|head)\\b.*?</\\1>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         private val BLOCK_BREAKS = Regex("</?(p|div|br|li|tr|h[1-6]|section|article|header|footer|ul|ol|table|blockquote)\\b[^>]*>", RegexOption.IGNORE_CASE)

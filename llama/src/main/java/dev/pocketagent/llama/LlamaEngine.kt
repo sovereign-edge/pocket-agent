@@ -46,6 +46,10 @@ class LlamaEngine private constructor(private var handle: Long) : AutoCloseable 
 
     private val lifecycleLock = Any()
 
+    // Both, and handle, are guarded by lifecycleLock.
+    private var generatingThread: Thread? = null
+    private var closing = false
+
     /**
      * Runs one model turn. [messagesJson] and [toolsJson] use the OpenAI Chat Completions shape. Returns JSON:
      * `{"content", "reasoning_content", "tool_calls": [{"id","name","arguments"}], "finish_reason",
@@ -53,29 +57,55 @@ class LlamaEngine private constructor(private var handle: Long) : AutoCloseable 
      */
     @Synchronized
     fun generate(messagesJson: String, toolsJson: String, options: GenerateOptions, listener: Listener): String {
-        check(handle != 0L) { "The model was unloaded." }
-        return nativeGenerate(handle, messagesJson, toolsJson, options.toJson(), listener)
+        val active = synchronized(lifecycleLock) {
+            check(handle != 0L && !closing) { "The model was unloaded." }
+            // A new turn starts uncancelled. Cleared here, under the lock cancel() and close() take, so a
+            // request that arrives once the turn is active is never wiped out.
+            nativeResetCancel(handle)
+            generatingThread = Thread.currentThread()
+            handle
+        }
+        try {
+            return nativeGenerate(active, messagesJson, toolsJson, options.toJson(), listener)
+        } finally {
+            synchronized(lifecycleLock) {
+                generatingThread = null
+                if (closing) free()
+            }
+        }
     }
 
     fun cancel() = synchronized(lifecycleLock) {
         if (handle != 0L) nativeCancel(handle)
     }
 
-    /** Frees the model and its cache, stopping any generation in progress first. */
+    /**
+     * Frees the model and its cache, stopping any generation in progress first. From another thread it returns once
+     * the generation has ended; from a [Listener] callback it returns at once and the model is freed when that
+     * generation returns, since native code is still using it.
+     */
     override fun close() {
-        cancel()
+        synchronized(lifecycleLock) {
+            if (handle == 0L) return
+            closing = true
+            nativeCancel(handle)
+            if (generatingThread === Thread.currentThread()) return
+        }
         synchronized(this) {
-            synchronized(lifecycleLock) {
-                if (handle != 0L) {
-                    nativeFree(handle)
-                    handle = 0L
-                }
-            }
+            synchronized(lifecycleLock) { free() }
+        }
+    }
+
+    private fun free() {
+        if (handle != 0L) {
+            nativeFree(handle)
+            handle = 0L
         }
     }
 
     private external fun nativeGenerate(handle: Long, messagesJson: String, toolsJson: String, optionsJson: String, listener: Listener): String
     private external fun nativeCancel(handle: Long)
+    private external fun nativeResetCancel(handle: Long)
     private external fun nativeFree(handle: Long)
 
     companion object {

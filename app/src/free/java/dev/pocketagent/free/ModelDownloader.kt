@@ -1,8 +1,11 @@
 package dev.pocketagent.free
 
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -46,30 +49,56 @@ class ModelDownloader(private val http: OkHttpClient, private val dir: File) {
             val request = Request.Builder().url(model.url)
                 .apply { if (offset > 0) header("Range", "bytes=$offset-") }
                 .build()
-            http.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) throw IOException("Download failed: HTTP ${response.code}")
-                // A server that ignores Range sends the whole file again (200 instead of 206); start over.
-                if (offset > 0 && response.code != 206) offset = 0L
-                val body = response.body ?: throw IOException("Empty response")
-                RandomAccessFile(part, "rw").use { out ->
-                    out.setLength(offset)
-                    out.seek(offset)
-                    val buffer = ByteArray(1 shl 16)
-                    val input = body.byteStream()
-                    var done = offset
-                    var lastReport = 0L
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        out.write(buffer, 0, n)
-                        done += n
-                        if (done - lastReport >= REPORT_EVERY_BYTES) {
+            val call = http.newCall(request)
+            // Cancelling the call is the only way out of a blocked connect or read, so a cancelled download lets go
+            // of the .part file at once instead of holding it until the server next sends something.
+            // Undispatched, so the watcher is already waiting before the first blocking call.
+            coroutineScope {
+                val canceller = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        call.cancel()
+                    }
+                }
+                try {
+                    call.execute().use { response ->
+                        if (!response.isSuccessful) throw IOException("Download failed: HTTP ${response.code}")
+                        // A server that ignores Range sends the whole file again (200 instead of 206); start over.
+                        if (offset > 0 && response.code != 206) offset = 0L
+                        val body = response.body ?: throw IOException("Empty response")
+                        RandomAccessFile(part, "rw").use { out ->
+                            out.setLength(offset)
+                            out.seek(offset)
+                            val buffer = ByteArray(1 shl 16)
+                            val input = body.byteStream()
+                            var done = offset
+                            var lastReport = 0L
+                            while (true) {
+                                val n = input.read(buffer)
+                                // Checked after the read: bytes that arrive once the job is cancelled are not written.
+                                ensureActive()
+                                if (n < 0) break
+                                // The space check budgeted for the declared size; a server that keeps sending must
+                                // not fill the phone. What is on disk so far stays, for a resume.
+                                if (done + n > model.sizeBytes) {
+                                    throw IOException("The server sent more than the expected ${model.sizeBytes} bytes for ${model.fileName}.")
+                                }
+                                out.write(buffer, 0, n)
+                                done += n
+                                if (done - lastReport >= REPORT_EVERY_BYTES) {
+                                    onProgress(DownloadProgress(done, model.sizeBytes))
+                                    lastReport = done
+                                }
+                            }
                             onProgress(DownloadProgress(done, model.sizeBytes))
-                            lastReport = done
                         }
                     }
-                    onProgress(DownloadProgress(done, model.sizeBytes))
+                } catch (e: IOException) {
+                    ensureActive() // a cancelled call fails with "Canceled": report the cancellation, not an error
+                    throw e
+                } finally {
+                    canceller.cancel()
                 }
             }
         }
@@ -78,7 +107,7 @@ class ModelDownloader(private val http: OkHttpClient, private val dir: File) {
             throw IOException("Download incomplete: ${part.length()} of ${model.sizeBytes} bytes. Try again to resume.")
         }
         model.sha256?.let { expected ->
-            val actual = sha256(part)
+            val actual = sha256(part) { ensureActive() }
             if (!actual.equals(expected, ignoreCase = true)) {
                 part.delete()
                 throw IOException("Checksum mismatch for ${model.fileName}; the file was deleted.")
@@ -98,11 +127,13 @@ class ModelDownloader(private val http: OkHttpClient, private val dir: File) {
         private const val SAFETY_MARGIN_BYTES = 512L * 1024 * 1024
         private const val REPORT_EVERY_BYTES = 4L * 1024 * 1024
 
-        fun sha256(file: File): String {
+        /** [check] runs between chunks; hashing gigabytes takes a while, so a caller can stop it by throwing. */
+        fun sha256(file: File, check: () -> Unit = {}): String {
             val digest = MessageDigest.getInstance("SHA-256")
             file.inputStream().use { input ->
                 val buffer = ByteArray(1 shl 16)
                 while (true) {
+                    check()
                     val n = input.read(buffer)
                     if (n < 0) break
                     digest.update(buffer, 0, n)

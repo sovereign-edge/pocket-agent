@@ -1,9 +1,14 @@
 package dev.pocketagent.tools
 
 import android.Manifest
+import android.app.Activity
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.provider.CalendarContract
 import android.provider.CallLog
@@ -24,10 +29,13 @@ import dev.pocketagent.agent.str
 import dev.pocketagent.device.NotificationCaptureService
 import dev.pocketagent.util.Times
 import dev.pocketagent.util.hasPermission
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.util.UUID
 
 private fun Context.contactName(number: String): String? {
     if (!hasPermission(Manifest.permission.READ_CONTACTS) || number.isBlank()) return null
@@ -151,12 +159,82 @@ class SendSmsTool(private val ctx: Context) : AgentTool(
         if (!ctx.hasPermission(Manifest.permission.SEND_SMS)) return@withContext missingPermission(Manifest.permission.SEND_SMS)
         val to = input.str("to") ?: return@withContext ToolOutput.error("Missing 'to'.")
         val body = input.str("body") ?: return@withContext ToolOutput.error("Missing 'body'.")
-        runCatching {
-            val sms = ctx.getSystemService(SmsManager::class.java)
-            val parts = sms.divideMessage(body)
-            sms.sendMultipartTextMessage(to, null, parts, null, null)
-            ToolOutput("SMS handed to the radio for $to (${parts.size} part(s)).")
-        }.getOrElse { ToolOutput.error("Sending failed: ${it.message}") }
+        // The send call returns before the radio has tried anything; whether each part went out is reported later,
+        // to a broadcast per part. Wait for those (bounded), so a failure such as airplane mode is not reported as sent.
+        val action = "dev.pocketagent.SMS_SENT.${UUID.randomUUID()}"
+        val results = HashMap<Int, Int>()
+        val allReported = CompletableDeferred<Unit>()
+        var partCount = 0
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val part = intent.getIntExtra(EXTRA_PART, -1)
+                synchronized(results) {
+                    if (part >= 0) results.putIfAbsent(part, resultCode)
+                    if (partCount > 0 && results.size >= partCount) allReported.complete(Unit)
+                }
+            }
+        }
+        ctx.registerReceiver(receiver, IntentFilter(action), Context.RECEIVER_NOT_EXPORTED)
+        try {
+            val parts = try {
+                val sms = ctx.getSystemService(SmsManager::class.java)
+                val divided = sms.divideMessage(body)
+                synchronized(results) { partCount = divided.size }
+                val sentIntents = ArrayList(divided.indices.map { part ->
+                    PendingIntent.getBroadcast(
+                        ctx, part, Intent(action).setPackage(ctx.packageName).putExtra(EXTRA_PART, part),
+                        PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                })
+                sms.sendMultipartTextMessage(to, null, divided, sentIntents, null)
+                divided
+            } catch (e: Exception) {
+                return@withContext ToolOutput.error("Sending failed: ${e.message}")
+            }
+            withTimeoutOrNull(SENT_REPORT_WAIT_MS) { allReported.await() }
+            val reported = synchronized(results) { HashMap(results) }
+            smsOutcome(to, parts.size, reported)
+        } finally {
+            runCatching { ctx.unregisterReceiver(receiver) }
+        }
+    }
+
+    companion object {
+        private const val EXTRA_PART = "part"
+        private const val SENT_REPORT_WAIT_MS = 20_000L
+
+        /** [reported] maps a part's index to the result code of its sent broadcast; parts not in it had no report yet. */
+        internal fun smsOutcome(to: String, parts: Int, reported: Map<Int, Int>): ToolOutput {
+            fun list(indices: List<Int>) = indices.joinToString { (it + 1).toString() }
+            val failed = (0 until parts).filter { reported[it] != null && reported[it] != Activity.RESULT_OK }
+            val unknown = (0 until parts).filter { reported[it] == null }
+            val sent = (0 until parts).filter { reported[it] == Activity.RESULT_OK }
+            return when {
+                failed.isEmpty() && unknown.isEmpty() -> ToolOutput("SMS sent to $to ($parts part(s)).")
+                failed.isNotEmpty() -> {
+                    val why = failed.map { reason(reported.getValue(it)) }.distinct().joinToString()
+                    val scope = if (parts == 1) "The SMS to $to was not sent" else "Part(s) ${list(failed)} of $parts of the SMS to $to were not sent"
+                    val rest = buildString {
+                        if (sent.isNotEmpty()) append(" Part(s) ${list(sent)} did go out; do not send them again.")
+                        if (unknown.isNotEmpty()) append(" No report yet for part(s) ${list(unknown)}.")
+                    }
+                    ToolOutput.error("$scope: $why.$rest")
+                }
+                else -> ToolOutput(
+                    "SMS handed to the radio for $to, but the phone has not confirmed " +
+                        (if (parts == 1) "it" else "part(s) ${list(unknown)} of $parts") +
+                        " as sent yet. It may still go out; check the Messages app before sending it again.",
+                )
+            }
+        }
+
+        private fun reason(code: Int): String = when (code) {
+            SmsManager.RESULT_ERROR_RADIO_OFF -> "the radio is off (airplane mode?)"
+            SmsManager.RESULT_ERROR_NO_SERVICE -> "no mobile service"
+            SmsManager.RESULT_ERROR_NULL_PDU -> "the message could not be encoded"
+            SmsManager.RESULT_ERROR_GENERIC_FAILURE -> "the phone reported a sending failure"
+            else -> "the phone reported error $code"
+        }
     }
 }
 

@@ -363,6 +363,13 @@ class AgentAccessibilityService : AccessibilityService() {
             // A prompt replaced before it was answered counts as declined.
             overlayDecision?.invoke(ApprovalDecision.DENY)
             removeOverlay()
+            overlayDecision = null
+            // Screen control can be switched off between the request and this runnable; there is then no window
+            // to attach to, and nobody could answer the prompt.
+            if (instance !== this) {
+                onDecision(ApprovalDecision.DENY)
+                return@post
+            }
             overlayDecision = onDecision
             val dp = resources.displayMetrics.density
             fun px(v: Int) = (v * dp).roundToInt()
@@ -430,8 +437,15 @@ class AgentAccessibilityService : AccessibilityService() {
                 y = px(32)
                 horizontalMargin = 0.03f
             }
-            getSystemService(WindowManager::class.java).addView(card, lp)
-            overlay = card
+            // The window token can also go away while this runs (BadTokenException). Decline rather than crash.
+            try {
+                getSystemService(WindowManager::class.java).addView(card, lp)
+                overlay = card
+            } catch (e: RuntimeException) {
+                overlay = null
+                overlayDecision = null
+                onDecision(ApprovalDecision.DENY)
+            }
         }
     }
 

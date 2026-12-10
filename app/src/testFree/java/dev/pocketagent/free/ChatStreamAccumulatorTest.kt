@@ -36,6 +36,23 @@ class ChatStreamAccumulatorTest {
     }
 
     @Test
+    fun aNewIdOnAReusedIndexStartsAnotherCall() {
+        // Some Ollama builds send every streamed call with index 0.
+        val (acc, _, _) = run(
+            false,
+            """{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"search_contacts","arguments":"{\"query\":"}}]}}]}""",
+            """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Sam\"}"}}]}}]}""",
+            """{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_b","function":{"name":"device_status","arguments":"{"}}]}}]}""",
+            """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]}}]}""",
+            """{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}""",
+        )
+        val calls = acc.toolCalls()
+        assertEquals(2, calls.size)
+        assertEquals(ToolCallData("call_a", "search_contacts", """{"query":"Sam"}"""), calls[0])
+        assertEquals(ToolCallData("call_b", "device_status", "{}"), calls[1])
+    }
+
+    @Test
     fun ollamaWholeToolCallAndReasoningField() {
         val (acc, text, thinking) = run(
             false,

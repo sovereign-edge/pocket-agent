@@ -92,6 +92,17 @@ class ChatAgentLoop(
                     val turn = backend.complete(request, emit)
                     val reply = turn.content.trim()
                     when {
+                        // Cut-off and blocked turns are checked first: a tool call in one may be missing arguments.
+                        turn.finishReason == "length" -> {
+                            rollback(mark)
+                            emit(AgentEvent.Notice("The reply hit the length limit. ${ToolGate.removed(acted)} Try asking for less at once."))
+                            return@withContext reply
+                        }
+                        turn.finishReason == "content_filter" -> {
+                            rollback(mark)
+                            emit(AgentEvent.Notice("The model's provider blocked this reply. ${ToolGate.removed(acted)}"))
+                            return@withContext ""
+                        }
                         turn.toolCalls.isNotEmpty() -> {
                             history += assistantMessage(turn)
                             val answered = history.size
@@ -112,16 +123,6 @@ class ChatAgentLoop(
                             attachImages(images)
                             mark = history.size
                             acted = true
-                        }
-                        turn.finishReason == "length" -> {
-                            rollback(mark)
-                            emit(AgentEvent.Notice("The reply hit the length limit. ${ToolGate.removed(acted)} Try asking for less at once."))
-                            return@withContext reply
-                        }
-                        turn.finishReason == "content_filter" -> {
-                            rollback(mark)
-                            emit(AgentEvent.Notice("The model's provider blocked this reply. ${ToolGate.removed(acted)}"))
-                            return@withContext ""
                         }
                         else -> {
                             history += assistantMessage(turn)

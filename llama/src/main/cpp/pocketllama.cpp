@@ -229,7 +229,8 @@ JNIEXPORT jstring JNICALL
 Java_dev_pocketagent_llama_LlamaEngine_nativeGenerate(JNIEnv * env, jobject, jlong handle, jstring messages_json,
                                                       jstring tools_json, jstring options_json, jobject listener) {
     auto * e = (Engine *) handle;
-    e->cancel = false;
+    // The cancel flag is cleared by nativeResetCancel before the turn is active, not here: a cancel that arrives
+    // between the Kotlin side entering generate() and this line belongs to this turn.
 
     try {
         const common_json messages = common_json::parse(to_std(env, messages_json));
@@ -401,6 +402,11 @@ Java_dev_pocketagent_llama_LlamaEngine_nativeGenerate(JNIEnv * env, jobject, jlo
 JNIEXPORT void JNICALL
 Java_dev_pocketagent_llama_LlamaEngine_nativeCancel(JNIEnv *, jobject, jlong handle) {
     ((Engine *) handle)->cancel = true;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_pocketagent_llama_LlamaEngine_nativeResetCancel(JNIEnv *, jobject, jlong handle) {
+    ((Engine *) handle)->cancel = false;
 }
 
 JNIEXPORT void JNICALL
