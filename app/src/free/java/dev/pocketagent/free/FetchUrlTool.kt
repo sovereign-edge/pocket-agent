@@ -10,6 +10,7 @@ import dev.pocketagent.agent.UNTRUSTED_NOTE
 import dev.pocketagent.agent.str
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -41,6 +42,8 @@ class FetchUrlTool(http: OkHttpClient) : AgentTool(
         // rebinding), and a proxy would connect on the tool's behalf without any check.
         .dns(PublicOnlyDns)
         .proxy(Proxy.NO_PROXY)
+        // Its own pool, so a connection the app opened to a private server without these checks is never reused.
+        .connectionPool(ConnectionPool())
         .build()
 
     override val properties = mapOf("url" to Schema.str("Full http:// or https:// URL"))

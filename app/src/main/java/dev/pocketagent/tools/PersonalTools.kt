@@ -179,6 +179,7 @@ class SendSmsTool(private val ctx: Context) : AgentTool(
             val parts = try {
                 val sms = ctx.getSystemService(SmsManager::class.java)
                 val divided = sms.divideMessage(body)
+                if (divided.isEmpty()) return@withContext ToolOutput.error("There is no message text to send.")
                 synchronized(results) { partCount = divided.size }
                 val sentIntents = ArrayList(divided.indices.map { part ->
                     PendingIntent.getBroadcast(

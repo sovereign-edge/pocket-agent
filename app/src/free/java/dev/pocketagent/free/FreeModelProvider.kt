@@ -16,7 +16,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
@@ -65,7 +67,7 @@ class FreeModelProvider(private val app: PocketAgentApp) : ModelProvider {
     private val jobs = HashMap<String, Job>()
 
     /** Model keys whose files are being removed; no download may start for them until that is done. Guarded by [jobs]. */
-    private val removing = HashSet<String>()
+    private val removing = HashMap<String, Int>()
     private var wiping = false
     private var engine: Pair<String, LlamaEngine>? = null
 
@@ -186,8 +188,11 @@ class FreeModelProvider(private val app: PocketAgentApp) : ModelProvider {
             val previous = jobs[model.key]
             if (previous?.isActive == true) return
             jobs[model.key] = scope.launch {
-                // A paused download may still be letting go of the .part file; two writers must never share it.
-                previous?.join()
+                // A paused download may still be letting go of the .part file; two writers must never share it. The
+                // wait can't be cancelled: deleteModel and wipe wait for this job alone, and that has to mean every
+                // earlier download for the model has stopped too.
+                withContext(NonCancellable) { previous?.join() }
+                ensureActive()
                 setStatus(model.key, DownloadStatus(0, file.sizeBytes, running = true))
                 try {
                     downloader.download(file) { progress ->
@@ -211,7 +216,7 @@ class FreeModelProvider(private val app: PocketAgentApp) : ModelProvider {
         val unfinished = synchronized(jobs) {
             jobs[model.key]?.takeUnless { it.isCompleted }?.also {
                 it.cancel()
-                removing += model.key
+                removing[model.key] = (removing[model.key] ?: 0) + 1
             }
         }
         synchronized(this) {
@@ -231,7 +236,7 @@ class FreeModelProvider(private val app: PocketAgentApp) : ModelProvider {
                     downloader.delete(file)
                     downloads.update { it - model.key }
                 } finally {
-                    synchronized(jobs) { removing -= model.key }
+                    synchronized(jobs) { removing[model.key]?.let { n -> if (n <= 1) removing.remove(model.key) else removing[model.key] = n - 1 } }
                 }
             }
         }
